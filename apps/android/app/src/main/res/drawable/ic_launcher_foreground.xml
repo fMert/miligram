@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist monochrome geometric M monogram (no paper-plane motif) -->
+    <path
+        android:fillColor="#F2F4F7"
+        android:pathData="M30,74V34h9l15,22l15,-22h9v40h-9V49L54,70L39,49v25H30z" />
+</vector>

@@ -1,0 +1,34 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Secrets & local developer configuration
+.env
+.env.local
+local.properties
+*.keystore
+*.jks
+
+# Never commit prebuilt native shared libraries (F-Droid build-from-source policy)
+*.so
+*.so.*
+*.dylib
+*.dll
+apps/android/app/src/main/jniLibs/
+
+# Third-party source / build artifacts
+/third_party/
+/build/
+
+# Gradle & Android
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+apps/android/.idea/
+*.iml
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

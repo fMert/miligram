@@ -1,0 +1,31 @@
+[package]
+name = "miligram-core"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Shared headless Rust core for Miligram (TDLib modern C JSON FFI + UniFFI)"
+
+[lib]
+name = "miligram_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+base64 = "0.22"
+dotenvy = "0.15"
+libc = "0.2"
+libloading = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+uniffi = { version = "0.33.0", features = ["tokio"] }

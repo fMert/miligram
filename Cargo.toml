@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/miligram-core",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/miligram/miligram"
+authors = ["Miligram Contributors"]
+
+# Optimize GPUI/Taffy/WGPU dependencies in dev builds so scrolling and layout run at 60+ FPS
+# while keeping miligram-core and miligram-desktop incremental rebuilds fast.
+[profile.dev.package."*"]
+opt-level = 2

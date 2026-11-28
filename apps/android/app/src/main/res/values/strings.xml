@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Miligram</string>
+    <string name="unofficial_notice">Unofficial independent Telegram API client. Not affiliated with Telegram FZ-LLC.</string>
+    <string name="sync_channel_name">Background Sync</string>
+    <string name="sync_notification_title">Miligram background sync</string>
+    <string name="sync_notification_text">Connected via fallback foreground sync (no UnifiedPush distributor found).</string>
+    <string name="messages_channel_name">Messages</string>
+</resources>

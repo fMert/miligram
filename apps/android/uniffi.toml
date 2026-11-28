@@ -1,0 +1,3 @@
+[crates.miligram_core.bindings.kotlin.rename]
+# Avoid Kotlin Throwable.message property collision in generated MiligramException.TdlibException.
+"MiligramError.TdlibError.message" = "errorMessage"
