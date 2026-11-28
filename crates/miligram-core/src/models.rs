@@ -230,6 +230,10 @@ pub struct MessageItem {
     pub download_file_id: Option<i32>,
     pub download_path: Option<String>,
     pub reactions: Vec<MessageReactionItem>,
+    /// TDLib inline ~40px JPEG preview (photo/video/GIF/video note), shown blurred while the real
+    /// thumbnail downloads — same trick the official apps use.
+    #[uniffi(default = None)]
+    pub media_minithumbnail: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]

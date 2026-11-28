@@ -153,4 +153,10 @@
     <string name="notif_fgs_active">Yedek dataSync etkin</string>
     <string name="notif_fgs_quota">dataSync kotası doldu; uygulamayı yeniden açın veya UnifiedPush kurun</string>
     <string name="notif_fgs_deferred">Yedek senkronizasyon uygulama ön plana gelene kadar ertelendi</string>
+    <string name="voice_message">Sesli mesaj</string>
+    <string name="pinned_message">Sabitlenmiş mesaj</string>
+    <string name="pinned_message_index">Sabitlenmiş mesaj %1$d/%2$d</string>
+    <string name="pinned_messages">Sabitlenmiş mesajlar</string>
+    <string name="cd_pinned_list">Tüm sabitlenmiş mesajlar</string>
+    <string name="pref_animations">Animasyonlar</string>
 </resources>

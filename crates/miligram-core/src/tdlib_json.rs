@@ -451,6 +451,7 @@ pub fn build_search_chat_messages(
     chat_id: i64,
     topic_id: Option<i32>,
     query: &str,
+    filter: Option<&str>,
     limit: u32,
 ) -> Value {
     json!({
@@ -461,6 +462,7 @@ pub fn build_search_chat_messages(
         "from_message_id": 0,
         "offset": 0,
         "limit": limit as i32,
+        "filter": filter.map(|f| json!({ "@type": f })),
     })
 }
 
@@ -951,6 +953,14 @@ impl Default for ParsedMedia {
     }
 }
 
+/// Decode the base64 `minithumbnail.data` of photo/video/animation/video-note content.
+pub fn parse_minithumbnail(content: &Value) -> Option<Vec<u8>> {
+    let b64 = ["photo", "video", "animation", "video_note"]
+        .iter()
+        .find_map(|k| content.get(*k)?.get("minithumbnail")?.get("data")?.as_str())?;
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
 pub fn extract_media_info(content: &Value) -> ParsedMedia {
     let ty = content.get("@type").and_then(Value::as_str).unwrap_or("");
     match ty {
@@ -960,8 +970,14 @@ pub fn extract_media_info(content: &Value) -> ParsedMedia {
                 .and_then(|p| p.get("sizes"))
                 .and_then(Value::as_array);
             let chosen = sizes.and_then(|arr| {
+                // Bubbles are ~80% of a phone screen wide (~1100px), so take the first size whose long
+                // side reaches 1000px (TDLib "y"), else the largest available.
                 arr.iter()
-                    .find(|s| s.get("width").and_then(Value::as_i64).unwrap_or(0) >= 320)
+                    .find(|s| {
+                        let w = s.get("width").and_then(Value::as_i64).unwrap_or(0);
+                        let h = s.get("height").and_then(Value::as_i64).unwrap_or(0);
+                        w.max(h) >= 1000
+                    })
                     .or_else(|| arr.last())
             });
             let w = chosen.and_then(|s| s.get("width")).and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -1440,6 +1456,7 @@ pub fn parse_message(obj: &Value) -> Option<MessageItem> {
         download_file_id: media.download_file_id,
         download_path: media.download_path,
         reactions,
+        media_minithumbnail: content.and_then(parse_minithumbnail),
     })
 }
 

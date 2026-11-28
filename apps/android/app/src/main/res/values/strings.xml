@@ -154,4 +154,10 @@
     <string name="notif_fgs_active">Fallback dataSync active</string>
     <string name="notif_fgs_quota">dataSync quota reached; reopen app or install UnifiedPush</string>
     <string name="notif_fgs_deferred">Fallback sync deferred until app is foregrounded</string>
+    <string name="voice_message">Voice message</string>
+    <string name="pinned_message">Pinned message</string>
+    <string name="pinned_message_index">Pinned message %1$d/%2$d</string>
+    <string name="pinned_messages">Pinned messages</string>
+    <string name="cd_pinned_list">All pinned messages</string>
+    <string name="pref_animations">Animations</string>
 </resources>

@@ -98,6 +98,14 @@ impl Palette {
     }
 }
 
+/// Spacing/radius scale shared with Android's `Ui` object (ThemePalette.kt). GPUI's rem is 16px, so the
+/// tailwind helpers cover most of it: XS=4 `_1`, S=8 `_2`, M=GUTTER=12 `_3`, L=16 `_4`, XL=24 `_6`;
+/// R_SM=8 `rounded_lg`, R_MD=12 `rounded_xl`, R_PILL `rounded_full`.
+pub(crate) mod ui {
+    /// Message bubble radius (no tailwind helper for 18px).
+    pub(crate) const R_LG: f32 = 18.0;
+}
+
 const AVATAR_COLORS: [u32; 7] = [
     0xe17076, 0xeda86c, 0xa695e7, 0x7bc862, 0x6ec9cb, 0x65aadd, 0xee7aae,
 ];

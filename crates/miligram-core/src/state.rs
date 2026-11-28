@@ -515,6 +515,7 @@ impl CoreState {
             download_file_id: None,
             download_path: None,
             reactions: Vec::new(),
+            media_minithumbnail: None,
         };
 
         let entry = self.messages_by_chat.entry(chat_id).or_default();

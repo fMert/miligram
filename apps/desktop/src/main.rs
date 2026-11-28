@@ -2876,6 +2876,7 @@ mod tests {
             download_file_id: None,
             download_path: None,
             reactions: vec![],
+            media_minithumbnail: None,
         };
         let rows = build_message_rows(&[mk(1, 1_700_000_000), mk(2, 1_700_000_060), mk(3, 1_700_100_000)]);
         let sep_count = rows

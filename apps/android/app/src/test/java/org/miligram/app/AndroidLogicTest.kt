@@ -41,17 +41,28 @@ class AndroidLogicTest {
         assertEquals("", fromBuild.apiHash)
         assertTrue(fromBuild.useTestDc)
 
-        val savedOverridesBuild = MiligramLogic.resolveInitialCredentials(
+        val buildOverridesSaved = MiligramLogic.resolveInitialCredentials(
+            savedApiId = 12345,
+            savedApiHash = "0123456789abcdef0123456789abcdef",
+            savedUseTestDc = true,
+            buildApiId = 99999,
+            buildApiHash = "ffffffffffffffffffffffffffffffff",
+            buildUseTestDc = false,
+        )
+        assertEquals(99999, buildOverridesSaved.apiId)
+        assertEquals("ffffffffffffffffffffffffffffffff", buildOverridesSaved.apiHash)
+        assertFalse(buildOverridesSaved.useTestDc)
+
+        val savedWithoutBuild = MiligramLogic.resolveInitialCredentials(
             savedApiId = 12345,
             savedApiHash = "0123456789abcdef0123456789abcdef",
             savedUseTestDc = false,
-            buildApiId = 99999,
-            buildApiHash = "ffffffffffffffffffffffffffffffff",
+            buildApiId = 0,
+            buildApiHash = "",
             buildUseTestDc = true,
         )
-        assertEquals(12345, savedOverridesBuild.apiId)
-        assertEquals("0123456789abcdef0123456789abcdef", savedOverridesBuild.apiHash)
-        assertFalse(savedOverridesBuild.useTestDc)
+        assertEquals(12345, savedWithoutBuild.apiId)
+        assertFalse(savedWithoutBuild.useTestDc)
     }
 
     @Test
@@ -123,6 +134,14 @@ class AndroidLogicTest {
         assertEquals("12:00 ✓", MiligramLogic.messageMetaText(msg.copy(isRead = false, isEdited = false), "12:00"))
         assertEquals("12:00 (edited)", MiligramLogic.messageMetaText(msg.copy(isOutgoing = false), "12:00"))
 
+        // DiffUtil: minithumbnail arrays compare by content, other fields still matter.
+        val photo = msg.copy(mediaMinithumbnail = byteArrayOf(1, 2, 3))
+        assertTrue(sameMessageContent(photo, photo.copy(mediaMinithumbnail = byteArrayOf(1, 2, 3))))
+        assertFalse(sameMessageContent(photo, photo.copy(mediaMinithumbnail = byteArrayOf(1, 2, 4))))
+        assertFalse(sameMessageContent(photo, photo.copy(mediaMinithumbnail = null)))
+        assertFalse(sameMessageContent(photo, photo.copy(mediaMinithumbnail = byteArrayOf(1, 2, 3), isRead = false)))
+        assertTrue(sameMessageContent(msg, msg.copy()))
+
         // Pending local sends (id <= 0) never become the history cursor; empty/local-only -> no cursor.
         assertEquals(7L, MiligramLogic.oldestServerMessageId(listOf(msg.copy(id = -3L), msg.copy(id = 7L), msg)))
         assertEquals(null, MiligramLogic.oldestServerMessageId(listOf(msg.copy(id = -1L))))
@@ -189,9 +208,10 @@ class AndroidLogicTest {
 
     @Test
     fun adapterHelpersFitMediaTimestampsAndBareUrls() {
-        assertEquals(280 to 200, fitMediaBox(0, 0, 500, 500))
+        assertEquals(500 to 375, fitMediaBox(0, 0, 500, 500))
         assertEquals(260 to 130, fitMediaBox(1000, 500, 260, 260))
-        assertEquals(200 to 100, fitMediaBox(200, 100, 260, 260))
+        assertEquals(260 to 130, fitMediaBox(200, 100, 260, 260)) // small thumbnails upscale to fill
+        assertEquals(150 to 300, fitMediaBox(500, 1000, 260, 300)) // tall photos are height-capped
         assertEquals(260 to 64, fitMediaBox(5000, 100, 260, 260))
 
         val utc = java.time.ZoneId.of("UTC")

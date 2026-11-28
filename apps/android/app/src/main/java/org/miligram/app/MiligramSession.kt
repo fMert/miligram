@@ -79,11 +79,16 @@ object MiligramLogic {
         buildApiId: Int,
         buildApiHash: String,
         buildUseTestDc: Boolean,
-    ): StoredCredentials = StoredCredentials(
-        apiId = if (savedApiId > 0) savedApiId else buildApiId,
-        apiHash = savedApiHash.ifBlank { buildApiHash },
-        useTestDc = savedUseTestDc ?: buildUseTestDc,
-    )
+    ): StoredCredentials = if (buildApiId > 0 && buildApiHash.isNotBlank()) {
+        // Build-time credentials (repo `.env`) always win over anything saved on the device.
+        StoredCredentials(buildApiId, buildApiHash, buildUseTestDc)
+    } else {
+        StoredCredentials(
+            apiId = savedApiId,
+            apiHash = savedApiHash,
+            useTestDc = savedUseTestDc ?: buildUseTestDc,
+        )
+    }
 
     fun formatError(error: Throwable): String = when (error) {
         is MiligramException.MissingCredentials -> "Missing Telegram API credentials: ${error.reason}"
@@ -267,6 +272,7 @@ object MiligramSession {
     private const val KEY_API_HASH = "api_hash"
     private const val KEY_USE_TEST_DC = "use_test_dc"
     private const val KEY_AMOLED_BLACK = "amoled_black"
+    private const val KEY_ANIMATIONS = "animations_enabled"
     private const val KEY_SORT_MODE = "chat_sort_mode"
     private const val KEY_DELETE_FOR_ALL = "delete_for_all"
     private const val KEY_FORWARD_WITHOUT_SENDER = "forward_without_sender"
@@ -389,6 +395,16 @@ object MiligramSession {
             .putBoolean(KEY_AMOLED_BLACK, enabled)
             .apply()
         syncPreferencesToCore(context)
+    }
+
+    fun isAnimationsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ANIMATIONS, false)
+
+    fun setAnimationsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ANIMATIONS, enabled)
+            .apply()
     }
 
     fun loadPreferences(context: Context): UserPreferences {

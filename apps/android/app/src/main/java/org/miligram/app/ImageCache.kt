@@ -38,11 +38,12 @@ object ImageCache {
         path: String?,
         maxSizePx: Int,
         circular: Boolean = false,
+        placeholder: Bitmap? = null,
         onResult: ((Boolean) -> Unit)? = null,
     ) {
         if (path.isNullOrBlank()) {
             view.tag = null
-            view.setImageDrawable(null)
+            view.setPlaceholder(placeholder)
             onResult?.invoke(false)
             return
         }
@@ -56,8 +57,8 @@ object ImageCache {
             return
         }
 
-        // Clear any recycled holder bitmap before background decode finishes.
-        view.setImageDrawable(null)
+        // Replace any recycled holder bitmap (with the placeholder, if any) before background decode finishes.
+        view.setPlaceholder(placeholder)
         onResult?.invoke(false)
 
         // ponytail: queued decodes for views scrolled away still run (no cancel); add per-view Job cancel if flings stall.
@@ -75,6 +76,8 @@ object ImageCache {
             }
         }
     }
+
+    private fun ImageView.setPlaceholder(bm: Bitmap?) = if (bm != null) setImageBitmap(bm) else setImageDrawable(null)
 
     fun evictPath(path: String) {
         val prefix = "$path|"

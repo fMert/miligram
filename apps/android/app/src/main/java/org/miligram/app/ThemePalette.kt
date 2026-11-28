@@ -122,3 +122,29 @@ data class ThemePalette(
         }
     }
 }
+
+/**
+ * Single spacing + corner-radius scale (dp) for every programmatic view. Use these instead of
+ * ad-hoc numbers so paddings and roundings stay consistent across screens.
+ */
+object Ui {
+    // Spacing scale (4dp grid).
+    const val XS = 4
+    const val S = 8
+    const val M = 12
+    const val L = 16
+    const val XL = 24
+
+    /** Horizontal gutter for screen edges, top bars, list rows and the composer. */
+    const val GUTTER = M
+
+    // Corner radii.
+    /** Small inner elements: reply bar, media inside a bubble, file/voice buttons, text inputs. */
+    const val R_SM = 8
+    /** Controls and cards: buttons, banners, pinned bar, dialogs' inner boxes. */
+    const val R_MD = 12
+    /** Message bubbles. */
+    const val R_LG = 18
+    /** Fully rounded: folder tabs, badges, reaction chips, date headers. */
+    const val R_PILL = 999
+}

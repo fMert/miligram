@@ -810,6 +810,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_miligram_core_checksum_method_miligramclient_get_me(
     ): Int
+    external fun uniffi_miligram_core_checksum_method_miligramclient_get_pinned_messages(
+    ): Int
     external fun uniffi_miligram_core_checksum_method_miligramclient_load_archived_chats(
     ): Int
     external fun uniffi_miligram_core_checksum_method_miligramclient_load_chats(
@@ -947,6 +949,8 @@ internal object UniffiLib {
     external fun uniffi_miligram_core_fn_method_miligramclient_get_forum_topics(`ptr`: Long,`chatId`: Long,`limit`: Int,
     ): Long
     external fun uniffi_miligram_core_fn_method_miligramclient_get_me(`ptr`: Long,
+    ): Long
+    external fun uniffi_miligram_core_fn_method_miligramclient_get_pinned_messages(`ptr`: Long,`chatId`: Long,`limit`: Int,
     ): Long
     external fun uniffi_miligram_core_fn_method_miligramclient_load_archived_chats(`ptr`: Long,`limit`: Int,
     ): Long
@@ -1233,6 +1237,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_miligram_core_checksum_method_miligramclient_get_me() and 0xFFFF) != 44550) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_miligram_core_checksum_method_miligramclient_get_pinned_messages() and 0xFFFF) != 8579) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_miligram_core_checksum_method_miligramclient_load_archived_chats() and 0xFFFF) != 27123) {
@@ -1759,6 +1766,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 
 // This template implements a class for working with a Rust struct via a handle
 // to the live Rust struct on the other side of the FFI.
@@ -1890,6 +1916,11 @@ public interface MiligramClientInterface {
     suspend fun `getForumTopics`(`chatId`: kotlin.Long, `limit`: kotlin.UInt): List<ForumTopicSummary>
     
     suspend fun `getMe`(): UserProfile
+    
+    /**
+     * Messages pinned in a chat, newest first (TDLib `searchMessagesFilterPinned`).
+     */
+    suspend fun `getPinnedMessages`(`chatId`: kotlin.Long, `limit`: kotlin.UInt): List<MessageItem>
     
     suspend fun `loadArchivedChats`(`limit`: kotlin.UInt): List<ChatSummary>
     
@@ -2427,6 +2458,32 @@ open class MiligramClient: Disposable, AutoCloseable, MiligramClientInterface
         { future -> UniffiLib.ffi_miligram_core_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterTypeUserProfile.lift(it) },
+        // Error FFI converter
+        MiligramException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Messages pinned in a chat, newest first (TDLib `searchMessagesFilterPinned`).
+     */
+    @Throws(MiligramException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `getPinnedMessages`(`chatId`: kotlin.Long, `limit`: kotlin.UInt) : List<MessageItem> {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_miligram_core_fn_method_miligramclient_get_pinned_messages(
+                uniffiHandle,
+                
+        FfiConverterLong.lower(`chatId`),
+        FfiConverterUInt.lower(`limit`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_miligram_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_miligram_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_miligram_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeMessageItem.lift(it) },
         // Error FFI converter
         MiligramException.ErrorHandler,
     )
@@ -4057,6 +4114,12 @@ data class MessageItem (
     var `downloadPath`: kotlin.String?
     , 
     var `reactions`: List<MessageReactionItem>
+    , 
+    /**
+     * TDLib inline ~40px JPEG preview (photo/video/GIF/video note), shown blurred while the real
+     * thumbnail downloads — same trick the official apps use.
+     */
+    var `mediaMinithumbnail`: kotlin.ByteArray? = null 
     
 ){
     
@@ -4097,6 +4160,7 @@ public object FfiConverterTypeMessageItem: FfiConverterRustBuffer<MessageItem> {
             FfiConverterOptionalInt.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeMessageReactionItem.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
         )
     }
 
@@ -4124,7 +4188,8 @@ public object FfiConverterTypeMessageItem: FfiConverterRustBuffer<MessageItem> {
             FfiConverterLong.allocationSize(value.`mediaSizeBytes`) +
             FfiConverterOptionalInt.allocationSize(value.`downloadFileId`) +
             FfiConverterOptionalString.allocationSize(value.`downloadPath`) +
-            FfiConverterSequenceTypeMessageReactionItem.allocationSize(value.`reactions`)
+            FfiConverterSequenceTypeMessageReactionItem.allocationSize(value.`reactions`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`mediaMinithumbnail`)
     )
 
     override fun write(value: MessageItem, buf: ByteBuffer) {
@@ -4152,6 +4217,7 @@ public object FfiConverterTypeMessageItem: FfiConverterRustBuffer<MessageItem> {
             FfiConverterOptionalInt.write(value.`downloadFileId`, buf)
             FfiConverterOptionalString.write(value.`downloadPath`, buf)
             FfiConverterSequenceTypeMessageReactionItem.write(value.`reactions`, buf)
+            FfiConverterOptionalByteArray.write(value.`mediaMinithumbnail`, buf)
     }
 }
 
@@ -5684,6 +5750,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteArray?> {
+    override fun read(buf: ByteBuffer): kotlin.ByteArray? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterByteArray.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ByteArray?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterByteArray.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ByteArray?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterByteArray.write(value, buf)
         }
     }
 }

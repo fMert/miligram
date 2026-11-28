@@ -1,10 +1,18 @@
 package org.miligram.app
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.SpannedString
@@ -61,6 +69,23 @@ internal fun circleDrawable(color: Int): GradientDrawable =
 /** Recolor a background created once in onCreateViewHolder (no per-bind drawable allocation). */
 private fun View.tintBg(color: Int) = (background as GradientDrawable).setColor(color)
 
+/** Bounded press ripple, created once per holder; [mask] null = the view's rectangle. Recolored per bind via [tintRipple]. */
+private fun rippleForeground(mask: android.graphics.drawable.Drawable? = null) =
+    RippleDrawable(ColorStateList.valueOf(0), null, mask ?: ColorDrawable(Color.WHITE))
+
+// Main-thread only; one ColorStateList per palette instead of per bind.
+private var ripplePalette: ThemePalette? = null
+private var rippleColors: ColorStateList? = null // not initialized statically: JVM unit tests load this file
+
+private fun View.tintRipple(p: ThemePalette) {
+    val colors = rippleColors?.takeIf { p === ripplePalette }
+        ?: ColorStateList.valueOf((p.textPrimary and 0xFFFFFF) or 0x24000000).also { // ~14% alpha
+            ripplePalette = p
+            rippleColors = it
+        }
+    (foreground as RippleDrawable).setColor(colors)
+}
+
 // ---- Pure helpers (unit-tested in AndroidLogicTest) ----
 
 /** Local calendar day number for a unix timestamp (DST-aware). */
@@ -81,10 +106,10 @@ internal fun listTimeStyle(unixSecs: Long, nowSecs: Long, zone: ZoneId = ZoneId.
     }
 }
 
-/** Kotlin port of core `fit_media_bounds`: scale (never up) into the box, min 64px, 280x200 when unknown. */
+/** Scale (up or down, aspect kept) to fill the box, min 64px; unknown size → full width at 4:3. */
 internal fun fitMediaBox(width: Int, height: Int, maxW: Int, maxH: Int): Pair<Int, Int> {
-    if (width <= 0 || height <= 0) return minOf(maxW, 280) to minOf(maxH, 200)
-    val scale = minOf(maxW.toFloat() / width, maxH.toFloat() / height, 1f)
+    if (width <= 0 || height <= 0) return maxW to minOf(maxH, maxW * 3 / 4)
+    val scale = minOf(maxW.toFloat() / width, maxH.toFloat() / height)
     return (width * scale).roundToInt().coerceIn(64, maxW) to (height * scale).roundToInt().coerceIn(64, maxH)
 }
 
@@ -228,6 +253,13 @@ private class FlowLayout(ctx: Context, private val maxW: Int, private val gap: I
     }
 }
 
+/** Data-class equality except [MessageItem.mediaMinithumbnail], which is compared by content (arrays compare by reference). */
+internal fun sameMessageContent(a: MessageItem, b: MessageItem): Boolean {
+    val am = a.mediaMinithumbnail
+    val bm = b.mediaMinithumbnail
+    return if (am === bm) a == b else am.contentEquals(bm) && a == b.copy(mediaMinithumbnail = am)
+}
+
 /**
  * Synchronous DiffUtil (not ListAdapter): callers read itemCount / scroll right after submit(), which an
  * async differ would break. Lists here are hundreds of rows, so main-thread diffing is cheap.
@@ -246,13 +278,16 @@ private fun <T> RecyclerView.Adapter<*>.dispatchDiff(
     }).dispatchUpdatesTo(this)
 }
 
+/** Chat avatar and forum topic icon size in list rows. */
+private const val LIST_AVATAR_DP = 48
+
 private fun unreadBadge(ctx: Context, px: (Int) -> Int) = TextView(ctx).apply {
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
     gravity = Gravity.CENTER
     minWidth = px(20)
     minHeight = px(20)
-    setPadding(px(6), 0, px(6), 0)
-    background = roundedRect(0, px(10).toFloat())
+    setPadding(px(Ui.XS), 0, px(Ui.XS), 0)
+    background = roundedRect(0, px(Ui.R_PILL).toFloat())
 }
 
 internal class ChatListAdapter(
@@ -286,14 +321,15 @@ internal class ChatListAdapter(
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(12), px(10), px(12), px(10))
+            setPadding(px(Ui.GUTTER), px(Ui.M), px(Ui.GUTTER), px(Ui.M))
             layoutParams = RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
+            foreground = rippleForeground()
         }
 
-        val avatarSize = px(46)
+        val avatarSize = px(LIST_AVATAR_DP)
         val avatarBox = FrameLayout(ctx)
         val avatarInitials = TextView(ctx).apply {
             gravity = Gravity.CENTER
@@ -312,7 +348,7 @@ internal class ChatListAdapter(
         avatarBox.addView(avatarImg, FrameLayout.LayoutParams(avatarSize, avatarSize))
         row.addView(
             avatarBox,
-            LinearLayout.LayoutParams(avatarSize, avatarSize).apply { marginEnd = px(12) },
+            LinearLayout.LayoutParams(avatarSize, avatarSize).apply { marginEnd = px(Ui.M) },
         )
 
         val leftCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -334,7 +370,7 @@ internal class ChatListAdapter(
         val rightCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
-            setPadding(px(8), 0, 0, 0)
+            setPadding(px(Ui.S), 0, 0, 0)
         }
         val time = TextView(ctx).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f) }
         val unread = unreadBadge(ctx, ::px)
@@ -349,9 +385,9 @@ internal class ChatListAdapter(
         val chat = items[position]
         val p = paletteProvider()
         val ctx = holder.itemView.context
-        val avatarPx = (46 * ctx.resources.displayMetrics.density).toInt()
+        val avatarPx = (LIST_AVATAR_DP * ctx.resources.displayMetrics.density).toInt()
 
-        holder.itemView.setBackgroundColor(p.bg)
+        holder.itemView.tintRipple(p)
         holder.avatarInitials.text = MiligramLogic.initials(chat.title)
         holder.avatarInitials.tintBg(MiligramLogic.avatarColor(chat.id))
 
@@ -361,6 +397,7 @@ internal class ChatListAdapter(
         }
         ImageCache.loadInto(holder.avatarImg, avatarPath, avatarPx, circular = true) { ok ->
             holder.avatarImg.visibility = if (ok) View.VISIBLE else View.GONE
+            holder.avatarInitials.visibility = if (ok) View.INVISIBLE else View.VISIBLE
         }
 
         val pinPrefix = if (chat.isPinned) "📌 " else ""
@@ -432,14 +469,15 @@ internal class ForumTopicListAdapter(
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(12), px(10), px(12), px(10))
+            setPadding(px(Ui.GUTTER), px(Ui.M), px(Ui.GUTTER), px(Ui.M))
             layoutParams = RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
+            foreground = rippleForeground()
         }
 
-        val iconSize = px(40)
+        val iconSize = px(LIST_AVATAR_DP)
         val icon = TextView(ctx).apply {
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -448,7 +486,7 @@ internal class ForumTopicListAdapter(
             background = circleDrawable(0)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        row.addView(icon, LinearLayout.LayoutParams(iconSize, iconSize).apply { marginEnd = px(12) })
+        row.addView(icon, LinearLayout.LayoutParams(iconSize, iconSize).apply { marginEnd = px(Ui.M) })
 
         val leftCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(ctx).apply {
@@ -469,7 +507,7 @@ internal class ForumTopicListAdapter(
         val rightCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
-            setPadding(px(8), 0, 0, 0)
+            setPadding(px(Ui.S), 0, 0, 0)
         }
         val time = TextView(ctx).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f) }
         val unread = unreadBadge(ctx, ::px)
@@ -484,7 +522,7 @@ internal class ForumTopicListAdapter(
         val topic = items[position]
         val p = paletteProvider()
 
-        holder.itemView.setBackgroundColor(p.bg)
+        holder.itemView.tintRipple(p)
         val iconColor = if (topic.iconColor != 0) {
             0xFF000000.toInt() or (topic.iconColor and 0xFFFFFF)
         } else {
@@ -545,6 +583,9 @@ internal class MessageListAdapter(
     var items: List<MessageItem> = emptyList()
         private set
 
+    /** In-app audio state label for a file id ("⏸ 0:12 / 0:42"), null when that file isn't loaded in the player. */
+    var voiceLabel: (Int) -> String? = { null }
+
     /** False for private/secret chats: incoming bubbles then never show the sender name. */
     var showSenderNames: Boolean = true
         set(value) {
@@ -556,6 +597,16 @@ internal class MessageListAdapter(
 
     private val bodyCache = LruCache<Pair<String, List<FormattedSpan>>, CharSequence>(256)
 
+    // ~40px TDLib inline previews (~6KB each decoded), keyed by (chatId, messageId).
+    private val miniCache = LruCache<Pair<Long, Long>, Bitmap>(128)
+
+    private fun minithumbnail(msg: MessageItem): Bitmap? {
+        val bytes = msg.mediaMinithumbnail ?: return null
+        val key = msg.chatId to msg.id
+        return miniCache.get(key)
+            ?: BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also { miniCache.put(key, it) }
+    }
+
     fun submit(messages: List<MessageItem>) {
         val old = items
         items = messages
@@ -564,7 +615,7 @@ internal class MessageListAdapter(
             messages,
             { a, b -> a.id == b.id || (a.localId != null && a.localId == b.localId) },
             // Date header / grouped sender depend on the previous row, so a changed neighbour forces a rebind.
-            { o, n -> old[o] == messages[n] && groupKey(old, o) == groupKey(messages, n) },
+            { o, n -> sameMessageContent(old[o], messages[n]) && groupKey(old, o) == groupKey(messages, n) },
         )
     }
 
@@ -600,22 +651,22 @@ internal class MessageListAdapter(
         val dateHeader = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
-            setPadding(px(12), px(4), px(12), px(4))
+            setPadding(px(Ui.M), px(Ui.XS), px(Ui.M), px(Ui.XS))
             visibility = View.GONE
-            background = roundedRect(0, 10f * d)
+            background = roundedRect(0, Ui.R_PILL * d)
         }
         container.addView(
             dateHeader,
             wrap().apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = px(6)
-                bottomMargin = px(4)
+                topMargin = px(Ui.S)
+                bottomMargin = px(Ui.S)
             },
         )
 
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(px(10), px(3), px(10), px(3))
+            setPadding(px(Ui.GUTTER), 0, px(Ui.GUTTER), 0)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -624,8 +675,11 @@ internal class MessageListAdapter(
 
         val bubble = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(px(12), px(8), px(12), px(8))
-            background = roundedRect(0, 12f * d)
+            setPadding(px(Ui.M), px(Ui.S), px(Ui.M), px(Ui.S))
+            background = roundedRect(0, Ui.R_LG * d)
+            foreground = rippleForeground(roundedRect(Color.WHITE, Ui.R_LG * d))
+            // Children (body/media) consume their own touches; mirror their pressed state so the bubble ripples.
+            setAddStatesFromChildren(true)
         }
         val sender = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -637,11 +691,11 @@ internal class MessageListAdapter(
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             maxWidth = maxBubbleTextWidth
-            setPadding(px(8), px(4), px(8), px(4))
+            setPadding(px(Ui.S), px(Ui.XS), px(Ui.S), px(Ui.XS))
             visibility = View.GONE
-            background = roundedRect(0, 6f * d)
+            background = roundedRect(0, Ui.R_SM * d)
         }
-        val radiusPx = 10f * d
+        val radiusPx = Ui.R_SM * d
         val mediaImage = ImageView(ctx).apply {
             adjustViewBounds = false
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -657,24 +711,26 @@ internal class MessageListAdapter(
         val mediaButton = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             maxWidth = maxBubbleTextWidth
-            setPadding(px(10), px(7), px(10), px(7))
+            setPadding(px(Ui.M), px(Ui.S), px(Ui.M), px(Ui.S))
             visibility = View.GONE
-            background = roundedRect(0, 8f * d)
+            background = roundedRect(0, Ui.R_SM * d)
         }
         val body = TextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             maxWidth = maxBubbleTextWidth
             setOnTouchListener(linkTapListener)
         }
-        val reactionsRow = FlowLayout(ctx, maxBubbleTextWidth, px(4)).apply { visibility = View.GONE }
+        val reactionsRow = FlowLayout(ctx, maxBubbleTextWidth, px(Ui.XS)).apply { visibility = View.GONE }
         val meta = TextView(ctx).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f) }
 
-        bubble.addView(sender)
-        bubble.addView(replyBar, wrap().apply { bottomMargin = px(4) })
-        bubble.addView(mediaImage, wrap().apply { bottomMargin = px(4) })
-        bubble.addView(mediaButton, wrap().apply { bottomMargin = px(4) })
-        bubble.addView(body)
-        bubble.addView(reactionsRow, wrap().apply { topMargin = px(4) })
+        // Every child must be WRAP_CONTENT: a MATCH_PARENT child inside this wrap_content bubble gets
+        // squeezed to the widest wrap_content sibling (e.g. the time stamp).
+        bubble.addView(sender, wrap().apply { bottomMargin = px(Ui.XS) })
+        bubble.addView(replyBar, wrap().apply { bottomMargin = px(Ui.XS) })
+        bubble.addView(mediaImage, wrap().apply { bottomMargin = px(Ui.XS) })
+        bubble.addView(mediaButton, wrap().apply { bottomMargin = px(Ui.XS) })
+        bubble.addView(body, wrap())
+        bubble.addView(reactionsRow, wrap().apply { topMargin = px(Ui.XS) })
         bubble.addView(meta, wrap().apply { gravity = Gravity.END })
         row.addView(bubble, wrap())
         container.addView(row)
@@ -703,8 +759,17 @@ internal class MessageListAdapter(
 
         holder.row.gravity = if (msg.isOutgoing) Gravity.END else Gravity.START
         holder.bubble.tintBg(if (msg.isOutgoing) p.bubbleOut else p.bubbleIn)
+        holder.bubble.tintRipple(p)
 
         val sameSenderAsPrev = prev != null && !newDay && !prev.isOutgoing && prev.senderName == msg.senderName
+        // Tight gap inside a same-sender run, wider on sender change; the date header brings its own margin.
+        val grouped = prev != null && !newDay && prev.isOutgoing == msg.isOutgoing && prev.senderName == msg.senderName
+        val rowTop = when {
+            newDay -> 0
+            grouped -> px(Ui.XS) / 2
+            else -> px(Ui.S)
+        }
+        holder.row.setPadding(holder.row.paddingLeft, rowTop, holder.row.paddingRight, 0)
         holder.sender.text = msg.senderName
         holder.sender.setTextColor(p.accent)
         holder.sender.visibility =
@@ -762,8 +827,8 @@ internal class MessageListAdapter(
             row.addView(
                 TextView(row.context).apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(px(8), px(3), px(8), px(3))
-                    background = roundedRect(0, px(10).toFloat())
+                    setPadding(px(Ui.S), px(Ui.XS), px(Ui.S), px(Ui.XS))
+                    background = roundedRect(0, px(Ui.R_PILL).toFloat())
                 },
             )
         }
@@ -784,14 +849,26 @@ internal class MessageListAdapter(
         }
 
         val dm = holder.itemView.resources.displayMetrics
-        val maxW = ((dm.widthPixels * 0.70f).toInt() - (24 * density).toInt())
-            .coerceIn((160 * density).toInt(), (260 * density).toInt())
-        val maxH = (260 * density).toInt()
+        // Same max as the body text (TextView maxWidth = 78%), so media and caption line up. Stickers stay small.
+        val maxW = if (msg.mediaKind == MediaKind.STICKER) {
+            (160 * density).toInt()
+        } else {
+            (dm.widthPixels * 0.78f).toInt()
+        }
+        // With a caption, media spans the full bubble width (tall images center-cropped to maxH) so there's
+        // no empty strip beside a height-capped portrait image; without a caption the bubble hugs the image.
+        val fillWidth = msg.mediaKind != MediaKind.STICKER && msg.text.isNotBlank()
+        val maxH = if (msg.mediaKind == MediaKind.STICKER) maxW else minOf(maxW * 13 / 10, (dm.heightPixels * 0.6f).toInt())
 
         fun bindBoundedImage(thumbPath: String?, clickPath: String?, clickFileId: Int?) {
             val (bw, bh) = fitMediaBox(msg.mediaWidth.toInt(), msg.mediaHeight.toInt(), maxW, maxH)
-            val wPx = bw.coerceAtLeast(1)
-            val hPx = bh.coerceAtLeast(1)
+            val wPx = (if (fillWidth) maxW else bw).coerceAtLeast(1)
+            val hPx = (if (fillWidth && msg.mediaWidth > 0u && msg.mediaHeight > 0u) {
+                (maxW.toLong() * msg.mediaHeight.toLong() / msg.mediaWidth.toLong()).toInt().coerceIn(64, maxH)
+            } else {
+                bh
+            }).coerceAtLeast(1)
+            holder.mediaImage.scaleType = if (fillWidth) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
             val lp = holder.mediaImage.layoutParams as LinearLayout.LayoutParams
             if (lp.width != wPx || lp.height != hPx) {
                 lp.width = wPx
@@ -806,11 +883,10 @@ internal class MessageListAdapter(
                 else -> "Photo"
             }
             holder.mediaImage.visibility = View.VISIBLE
-            if (thumbPath != null) {
-                ImageCache.loadInto(holder.mediaImage, thumbPath, maxOf(wPx, hPx), circular = false)
-            } else {
-                holder.mediaImage.tag = null
-                holder.mediaImage.setImageDrawable(null)
+            // Blurred inline preview until the real thumbnail is decoded (or downloaded).
+            val mini = minithumbnail(msg)
+            ImageCache.loadInto(holder.mediaImage, thumbPath, maxOf(wPx, hPx), placeholder = mini) { ok ->
+                setBlur(holder.mediaImage, !ok && mini != null, density)
             }
             holder.mediaImage.setOnClickListener { onMediaClick(msg, clickPath, clickFileId) }
         }
@@ -822,12 +898,18 @@ internal class MessageListAdapter(
                 ""
             }
             holder.mediaButton.visibility = View.VISIBLE
-            holder.mediaButton.text = MiligramLogic.mediaDisplayLabel(
-                msg = msg,
-                isDownloaded = targetPath != null,
-                isDownloading = isDownloading(targetFileId),
-                sizeLabel = sizeLabel,
-            )
+            val downloading = isDownloading(targetFileId)
+            holder.mediaButton.text = targetFileId?.let(voiceLabel)
+                ?: if (msg.mediaKind == MediaKind.VOICE && !downloading) {
+                    "▶ " + holder.itemView.context.getString(R.string.voice_message)
+                } else {
+                    MiligramLogic.mediaDisplayLabel(
+                        msg = msg,
+                        isDownloaded = targetPath != null,
+                        isDownloading = downloading,
+                        sizeLabel = sizeLabel,
+                    )
+                }
             holder.mediaButton.tintBg(p.surface)
             holder.mediaButton.setTextColor(p.accent)
             holder.mediaButton.setOnClickListener { onMediaClick(msg, targetPath, targetFileId) }
@@ -850,7 +932,7 @@ internal class MessageListAdapter(
                 }
                 val targetFileId = msg.downloadFileId ?: msg.mediaFileId
                 val targetPath = msg.downloadPath?.takeIf { it.isNotBlank() } ?: resolvedFilePath(targetFileId)
-                if (thumbPath != null || msg.mediaFileId != null) {
+                if (thumbPath != null || msg.mediaFileId != null || msg.mediaMinithumbnail != null) {
                     bindBoundedImage(thumbPath, targetPath, targetFileId)
                 } else {
                     clearMediaImage(holder)
@@ -874,6 +956,13 @@ internal class MessageListAdapter(
         holder.mediaImage.visibility = View.GONE
         holder.mediaImage.tag = null
         holder.mediaImage.setImageDrawable(null)
+        setBlur(holder.mediaImage, false, 0f)
+    }
+
+    /** API 31+ blur for the minithumbnail placeholder; older devices show it upscaled (bilinear) unblurred. */
+    private fun setBlur(view: View, on: Boolean, density: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        view.setRenderEffect(if (on) RenderEffect.createBlurEffect(12 * density, 12 * density, Shader.TileMode.CLAMP) else null)
     }
 
     class Holder(

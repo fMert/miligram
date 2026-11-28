@@ -16,7 +16,7 @@ use miligram_core::{
     render_rich_text,
 };
 
-use crate::theme::{Palette, ThemeMode, is_gpui_image_path, open_external, render_avatar};
+use crate::theme::{Palette, ThemeMode, is_gpui_image_path, open_external, render_avatar, ui};
 use crate::{
     ChatTab, DesktopApp, InputTarget, LoginField, MessageRow, Overlay, connection_label,
     sort_mode_label,
@@ -175,7 +175,7 @@ impl DesktopApp {
         let mut card = div()
             .w(px(460.0))
             .p_6()
-            .rounded_lg()
+            .rounded_xl()
             .bg(Palette::c(p.sidebar))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -197,9 +197,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("amoled-login-toggle")
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -222,8 +222,9 @@ impl DesktopApp {
         if let Some(err) = &self.error_banner {
             card = card.child(
                 div()
-                    .p_3()
-                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(p.danger))
@@ -273,8 +274,9 @@ impl DesktopApp {
                 .child(
                     div()
                         .id("login-test-dc")
-                        .p_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_2()
+                        .rounded_xl()
                         .bg(Palette::c(p.surface))
                         .border_1()
                         .border_color(Palette::c(if active_field == LoginField::UseTestDc {
@@ -317,8 +319,9 @@ impl DesktopApp {
                 .child(
                     div()
                         .id("login-connect-btn")
-                        .py_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .rounded_xl()
                         .bg(Palette::c(p.accent))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -379,7 +382,7 @@ impl DesktopApp {
                     .py_2()
                     .flex()
                     .justify_center()
-                    .child(div().p_4().rounded_lg().bg(rgb(0xffffff)).child(grid))
+                    .child(div().p_4().rounded_xl().bg(rgb(0xffffff)).child(grid))
             } else {
                 div()
                     .w_full()
@@ -394,8 +397,9 @@ impl DesktopApp {
             card = card.child(qr_box).child(
                 div()
                     .id("switch-to-phone-btn")
-                    .py_2()
-                    .rounded_md()
+                    .px_3()
+                    .py_1()
+                    .rounded_xl()
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(p.border))
@@ -472,8 +476,9 @@ impl DesktopApp {
                 card = card
                     .child(
                         div()
-                            .p_2()
-                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.accent))
@@ -484,8 +489,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("auth-submit-btn")
-                            .py_2()
-                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .rounded_xl()
                             .bg(Palette::c(p.accent))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -508,8 +514,9 @@ impl DesktopApp {
                 card = card.child(
                     div()
                         .id("switch-to-qr-btn")
-                        .py_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .rounded_xl()
                         .bg(Palette::c(p.surface))
                         .border_1()
                         .border_color(Palette::c(p.border))
@@ -553,8 +560,9 @@ impl DesktopApp {
             .child(
                 div()
                     .id(id)
-                    .p_2()
-                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .rounded_xl()
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(if focused { p.accent } else { p.border }))
@@ -641,9 +649,9 @@ impl DesktopApp {
             .id("global-search-box")
             .flex_1()
             .min_w_0()
-            .px_2()
-            .py_1()
-            .rounded_md()
+            .px_3()
+            .py_2()
+            .rounded_xl()
             .bg(Palette::c(p.surface))
             .border_1()
             .border_color(Palette::c(if search_focused { p.accent } else { p.border }))
@@ -687,7 +695,7 @@ impl DesktopApp {
         }
 
         // Chat folder tabs (All, Archive, user folders)
-        let mut folder_tabs = div().flex().flex_wrap().gap_1();
+        let mut folder_tabs = div().flex().flex_wrap().gap_2();
         let tabs: Vec<(ChatTab, String)> = {
             let mut v = vec![
                 (ChatTab::All, "All".to_string()),
@@ -703,9 +711,9 @@ impl DesktopApp {
             folder_tabs = folder_tabs.child(
                 div()
                     .id(SharedString::from(format!("folder-tab-{idx}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .rounded_full()
                     .bg(Palette::c(if is_active { p.accent } else { p.surface }))
                     .text_xs()
                     .font_weight(if is_active {
@@ -792,7 +800,8 @@ impl DesktopApp {
             .flex_col()
             .child(
                 div()
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::c(p.border))
                     .flex()
@@ -806,9 +815,9 @@ impl DesktopApp {
                             .child(
                                 div()
                                     .id("open-drawer-btn")
-                                    .px_2()
+                                    .px_3()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded_xl()
                                     .bg(Palette::c(p.surface))
                                     .border_1()
                                     .border_color(Palette::c(p.border))
@@ -875,7 +884,7 @@ impl DesktopApp {
         let mut meta_right = div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap_2()
             .flex_shrink_0()
             .child(div().text_xs().text_color(Palette::c(p.muted)).child(ts));
 
@@ -891,7 +900,10 @@ impl DesktopApp {
         if chat.unread_count > 0 {
             meta_right = meta_right.child(
                 div()
-                    .px_2()
+                    .min_w_5()
+                    .px_1()
+                    .flex()
+                    .justify_center()
                     .rounded_full()
                     .bg(Palette::c(if chat.is_muted { p.border } else { p.accent }))
                     .text_xs()
@@ -933,7 +945,7 @@ impl DesktopApp {
             .flex_shrink_0()
             .w_full()
             .px_3()
-            .py_2()
+            .py_3()
             .border_b_1()
             .border_color(Palette::c(p.border))
             .bg(Palette::c(if is_selected {
@@ -954,7 +966,7 @@ impl DesktopApp {
                 chat.avatar_path.as_deref(),
                 &chat.title,
                 chat.id,
-                40.0,
+                48.0,
             ))
             .child(
                 div()
@@ -1032,14 +1044,17 @@ impl DesktopApp {
                 let mut right_meta = div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .flex_shrink_0()
                     .child(div().text_xs().text_color(Palette::c(p.muted)).child(ts));
 
                 if topic.unread_count > 0 {
                     right_meta = right_meta.child(
                         div()
-                            .px_2()
+                            .min_w_5()
+                            .px_1()
+                            .flex()
+                            .justify_center()
                             .rounded_full()
                             .bg(Palette::c(p.accent))
                             .text_xs()
@@ -1055,7 +1070,7 @@ impl DesktopApp {
                         .flex_shrink_0()
                         .w_full()
                         .px_3()
-                        .py_2()
+                        .py_3()
                         .border_b_1()
                         .border_color(Palette::c(p.border))
                         .bg(Palette::c(if is_selected {
@@ -1074,8 +1089,8 @@ impl DesktopApp {
                         .gap_3()
                         .child(
                             div()
-                                .w(px(34.0))
-                                .h(px(34.0))
+                                .w(px(48.0))
+                                .h(px(48.0))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(Palette::c(badge_color))
@@ -1164,7 +1179,8 @@ impl DesktopApp {
             .flex_col()
             .child(
                 div()
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::c(p.border))
                     .flex()
@@ -1173,9 +1189,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("exit-forum-topics-btn")
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -1250,7 +1266,7 @@ impl DesktopApp {
             div()
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap_2()
                 .min_w_0()
                 .child(render_avatar(
                     chat.avatar_path.as_deref(),
@@ -1293,9 +1309,9 @@ impl DesktopApp {
                 .child(
                     div()
                         .id("toggle-chat-search-btn")
-                        .px_2()
+                        .px_3()
                         .py_1()
-                        .rounded_md()
+                        .rounded_xl()
                         .bg(Palette::c(if self.chat_search_open {
                             p.surface_active
                         } else {
@@ -1318,9 +1334,9 @@ impl DesktopApp {
                 .child(
                     div()
                         .id("toggle-chat-info-btn")
-                        .px_2()
+                        .px_3()
                         .py_1()
-                        .rounded_md()
+                        .rounded_xl()
                         .bg(Palette::c(if self.chat_info_open {
                             p.surface_active
                         } else {
@@ -1352,7 +1368,7 @@ impl DesktopApp {
             .flex_col()
             .child(
                 div()
-                    .px_4()
+                    .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(Palette::c(p.border))
@@ -1368,10 +1384,13 @@ impl DesktopApp {
         if let Some(err) = &self.error_banner {
             pane = pane.child(
                 div()
-                    .px_4()
+                    .mx_3()
+                    .my_2()
+                    .px_3()
                     .py_2()
+                    .rounded_xl()
                     .bg(Palette::c(p.surface))
-                    .border_b_1()
+                    .border_1()
                     .border_color(Palette::c(p.danger))
                     .flex()
                     .items_center()
@@ -1419,7 +1438,7 @@ impl DesktopApp {
 
             pane = pane.child(
                 div()
-                    .px_4()
+                    .px_3()
                     .py_2()
                     .bg(Palette::c(p.sidebar))
                     .border_b_1()
@@ -1431,9 +1450,9 @@ impl DesktopApp {
                         div()
                             .id("chat-search-input")
                             .flex_1()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(if focused { p.accent } else { p.border }))
@@ -1463,9 +1482,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("chat-search-close")
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .text_xs()
                             .text_color(Palette::c(p.muted))
@@ -1501,14 +1520,14 @@ impl DesktopApp {
             let msg_thumb = self.msg_list.scrollbar_thumb();
             let virtual_list = list(
                 self.msg_list.state.clone(),
-                cx.processor(move |this, ix, _window, cx| {
+                cx.processor(move |this, ix: usize, _window, cx| {
                     let Some(row) = this.msg_rows.get(ix) else {
                         return div().into_any_element();
                     };
                     let inner = match row {
                         MessageRow::DateSeparator(date_label) => div()
                             .w_full()
-                            .py_1()
+                            .py_2()
                             .flex()
                             .justify_center()
                             .child(
@@ -1533,10 +1552,21 @@ impl DesktopApp {
                             )
                             .into_any_element(),
                     };
+                    // Android rhythm: 2px inside a same-sender run, S on sender change; date pills carry their own margin.
+                    let prev = ix.checked_sub(1).and_then(|i| this.msg_rows.get(i));
+                    let top = match (row, prev) {
+                        (MessageRow::DateSeparator(_), _) | (_, Some(MessageRow::DateSeparator(_))) => px(0.0),
+                        (MessageRow::Message(m), Some(MessageRow::Message(pm)))
+                            if pm.is_outgoing == m.is_outgoing && pm.sender_name == m.sender_name =>
+                        {
+                            px(2.0)
+                        }
+                        _ => px(8.0),
+                    };
                     div()
                         .w_full()
-                        .px_4()
-                        .py_1()
+                        .px_3()
+                        .pt(top)
                         .on_scroll(cx.listener(|this, event, window, cx| {
                             this.handle_msg_list_scroll(event, window, cx);
                         }))
@@ -1550,6 +1580,7 @@ impl DesktopApp {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .py_2()
                 .child(virtual_list)
                 .when_some(msg_thumb, |el, (top, h)| {
                     el.child(
@@ -1612,8 +1643,9 @@ impl DesktopApp {
 
         let mut bubble = div()
             .max_w(relative(0.75))
-            .p_3()
-            .rounded_lg()
+            .px_3()
+            .py_2()
+            .rounded(px(ui::R_LG))
             .bg(Palette::c(if msg.is_outgoing {
                 p.bubble_out
             } else {
@@ -1646,7 +1678,7 @@ impl DesktopApp {
                 div()
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded_lg()
                     .bg(Palette::c(p.sidebar))
                     .border_l_2()
                     .border_color(Palette::c(p.accent))
@@ -1979,7 +2011,7 @@ impl DesktopApp {
                 .w(bw)
                 .h(bh)
                 .overflow_hidden()
-                .rounded_md()
+                .rounded_lg()
                 .bg(Palette::c(p.bg))
                 .flex()
                 .items_center()
@@ -2077,9 +2109,9 @@ impl DesktopApp {
                         div()
                             .id(SharedString::from(format!("play-{}-{}", msg.chat_id, msg.id)))
                             .self_start()
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_full()
+                            .rounded_lg()
                             .bg(Palette::c(p.sidebar))
                             .border_1()
                             .border_color(Palette::c(p.accent))
@@ -2104,9 +2136,9 @@ impl DesktopApp {
                         div()
                             .id(SharedString::from(format!("vdl-{}-{}", msg.chat_id, msg.id)))
                             .self_start()
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_full()
+                            .rounded_lg()
                             .bg(Palette::c(p.sidebar))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -2160,7 +2192,7 @@ impl DesktopApp {
             .id(SharedString::from(format!("file-{}-{}", msg.chat_id, msg.id)))
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded_lg()
             .bg(Palette::c(p.sidebar))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -2207,9 +2239,9 @@ impl DesktopApp {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px_2()
+                        .px_3()
                         .py_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(Palette::c(p.surface))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2251,7 +2283,7 @@ impl DesktopApp {
             wrapper = wrapper.child(
                 div()
                     .px_3()
-                    .py_1()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::c(p.border))
                     .bg(Palette::c(p.surface))
@@ -2285,7 +2317,7 @@ impl DesktopApp {
             wrapper = wrapper.child(
                 div()
                     .px_3()
-                    .py_1()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::c(p.border))
                     .bg(Palette::c(p.surface))
@@ -2319,16 +2351,17 @@ impl DesktopApp {
 
         wrapper.child(
             div()
-                .p_3()
+                .px_3()
+                .py_2()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
                         .id("attach-file-btn")
-                        .px_2()
-                        .py_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .rounded_xl()
                         .bg(Palette::c(p.surface))
                         .border_1()
                         .border_color(Palette::c(p.border))
@@ -2347,8 +2380,9 @@ impl DesktopApp {
                         .min_w_0()
                         .max_h(px(180.0))
                         .overflow_y_scroll()
-                        .p_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_2()
+                        .rounded_xl()
                         .bg(Palette::c(p.surface))
                         .border_1()
                         .border_color(Palette::c(if composer_focused {
@@ -2374,9 +2408,9 @@ impl DesktopApp {
                 .child(
                     div()
                         .id("send-msg-btn")
-                        .px_4()
-                        .py_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .rounded_xl()
                         .bg(Palette::c(p.accent))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2447,7 +2481,7 @@ impl DesktopApp {
             .p_4()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -2486,13 +2520,13 @@ impl DesktopApp {
             if has_meta {
                 let mut meta_box = div()
                     .p_3()
-                    .rounded_md()
+                    .rounded_xl()
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(p.border))
                     .flex()
                     .flex_col()
-                    .gap_2();
+                    .gap_3();
 
                 if !d.description.trim().is_empty() {
                     meta_box = meta_box.child(self.render_info_field(
@@ -2631,7 +2665,7 @@ impl DesktopApp {
                         div()
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -2712,8 +2746,8 @@ impl DesktopApp {
                         name_row = name_row.child(
                             div()
                                 .flex_shrink_0()
-                                .px_1()
-                                .rounded_sm()
+                                .px_2()
+                                .rounded_full()
                                 .bg(Palette::c(if role == "owner" {
                                     p.accent
                                 } else {
@@ -2732,9 +2766,9 @@ impl DesktopApp {
                     members_col = members_col.child(
                         div()
                             .id(SharedString::from(format!("info-member-{chat_id}-{uid}")))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .cursor_pointer()
                             .on_click(
@@ -2744,7 +2778,7 @@ impl DesktopApp {
                             )
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
                             .child(render_avatar(
                                 member.user.avatar_path.as_deref(),
                                 &member.user.display_name,
@@ -2811,8 +2845,8 @@ impl DesktopApp {
             .flex_col()
             .child(
                 div()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::c(p.border))
                     .flex()
@@ -2828,9 +2862,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("close-chat-info-btn")
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .text_xs()
                             .text_color(Palette::c(p.muted))
@@ -2857,9 +2891,9 @@ impl DesktopApp {
         div()
             .id(id)
             .w_full()
-            .px_3()
-            .py_2()
-            .rounded_md()
+            .px_4()
+            .py_3()
+            .rounded_xl()
             .bg(Palette::c(p.surface))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -3020,8 +3054,8 @@ impl DesktopApp {
         let mut card = div()
             .w(px(440.0))
             .max_h(px(580.0))
-            .p_5()
-            .rounded_lg()
+            .p_4()
+            .rounded_xl()
             .bg(Palette::c(p.sidebar))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -3044,9 +3078,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("close-overlay-btn")
-                            .px_2()
+                            .px_3()
                             .py_1()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .text_xs()
                             .text_color(Palette::c(p.muted))
@@ -3111,13 +3145,13 @@ impl DesktopApp {
                     if has_bio || birthday.is_some() {
                         let mut extra = div()
                             .p_3()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
                             .flex()
                             .flex_col()
-                            .gap_2();
+                            .gap_3();
                         if has_bio {
                             extra = extra.child(self.render_info_field(
                                 "Bio",
@@ -3198,7 +3232,7 @@ impl DesktopApp {
                                 .id(SharedString::from(format!("contact-row-{uid}")))
                                 .px_3()
                                 .py_2()
-                                .rounded_md()
+                                .rounded_xl()
                                 .bg(Palette::c(p.surface))
                                 .cursor_pointer()
                                 .on_click(
@@ -3287,7 +3321,7 @@ impl DesktopApp {
                                 .id(SharedString::from(format!("grp-member-{uid}")))
                                 .px_3()
                                 .py_2()
-                                .rounded_md()
+                                .rounded_xl()
                                 .bg(Palette::c(if selected {
                                     p.surface_active
                                 } else {
@@ -3312,7 +3346,7 @@ impl DesktopApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_3()
                                         .child(render_avatar(
                                             u.avatar_path.as_deref(),
                                             &u.display_name,
@@ -3371,8 +3405,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("submit-new-group-btn")
-                            .py_2()
-                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .rounded_xl()
                             .bg(Palette::c(p.accent))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3423,8 +3458,9 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("submit-new-channel-btn")
-                            .py_2()
-                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .rounded_xl()
                             .bg(Palette::c(p.accent))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3446,8 +3482,9 @@ impl DesktopApp {
                         div()
                             .id(SharedString::from(format!("theme-{:?}", mode)))
                             .flex_1()
-                            .py_2()
-                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .rounded_xl()
                             .bg(Palette::c(if active { p.accent } else { p.surface }))
                             .border_1()
                             .border_color(Palette::c(if active { p.accent } else { p.border }))
@@ -3503,7 +3540,7 @@ impl DesktopApp {
                             .id("set-sort-mode")
                             .px_3()
                             .py_2()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -3532,8 +3569,9 @@ impl DesktopApp {
                         div()
                             .id("settings-logout-btn")
                             .mt_2()
-                            .py_2()
-                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.danger))
@@ -3572,7 +3610,7 @@ impl DesktopApp {
                             .id(SharedString::from(format!("fwd-target-{to_chat_id}")))
                             .px_3()
                             .py_2()
-                            .rounded_md()
+                            .rounded_xl()
                             .bg(Palette::c(p.surface))
                             .cursor_pointer()
                             .on_click(
@@ -3588,7 +3626,7 @@ impl DesktopApp {
                             )
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
                             .child(render_avatar(
                                 chat.avatar_path.as_deref(),
                                 &chat.title,
@@ -3667,7 +3705,7 @@ impl DesktopApp {
             .id(id)
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded_xl()
             .bg(Palette::c(p.surface))
             .border_1()
             .border_color(Palette::c(p.border))

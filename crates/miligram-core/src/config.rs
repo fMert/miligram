@@ -119,7 +119,11 @@ pub fn default_preferences() -> UserPreferences {
 /// Never panics when variables are absent or malformed.
 #[uniffi::export]
 pub fn load_env_credentials() -> EnvCredentials {
-    let _ = dotenvy::dotenv();
+    // CWD (and parents) first, then the repo-root `.env` this crate was built from, so the
+    // desktop app finds credentials no matter where it is launched from.
+    if dotenvy::dotenv().is_err() {
+        let _ = dotenvy::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env"));
+    }
 
     let api_id = std::env::var("MILIGRAM_API_ID")
         .or_else(|_| std::env::var("API_ID"))

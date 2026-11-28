@@ -3,17 +3,30 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-fun readOptionalInt(propName: String, vararg envNames: String): Int {
-    val raw = providers.gradleProperty(propName).orNull
-        ?: envNames.firstNotNullOfOrNull { System.getenv(it) }
-    return raw?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 0
-}
+// Repo-root `.env` (gitignored, same file the desktop app reads) as the last fallback.
+val dotEnv: Map<String, String> = rootProject.file("../../.env").takeIf { it.isFile }
+    ?.readLines()
+    ?.mapNotNull { line ->
+        line.trim().takeIf { it.isNotEmpty() && !it.startsWith("#") && "=" in it }
+            ?.split("=", limit = 2)?.let { (k, v) -> k.trim() to v.trim().trim('"') }
+    }
+    ?.toMap()
+    .orEmpty()
 
-fun readOptionalString(propName: String, vararg envNames: String): String {
-    val raw = providers.gradleProperty(propName).orNull
+fun readRaw(propName: String, vararg envNames: String): String? =
+    providers.gradleProperty(propName).orNull
         ?: envNames.firstNotNullOfOrNull { System.getenv(it) }
-    return raw?.trim().orEmpty()
-}
+        ?: envNames.firstNotNullOfOrNull { dotEnv[it]?.takeIf(String::isNotEmpty) }
+
+fun readOptionalInt(propName: String, vararg envNames: String): Int =
+    readRaw(propName, *envNames)?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 0
+
+fun readOptionalString(propName: String, vararg envNames: String): String =
+    readRaw(propName, *envNames)?.trim().orEmpty()
+
+// Debug defaults to the test DC unless `.env`/env/-P sets MILIGRAM_USE_TEST_DC=false.
+val debugUseTestDc = readRaw("MILIGRAM_USE_TEST_DC", "MILIGRAM_USE_TEST_DC")
+    ?.trim()?.lowercase()?.let { it in setOf("1", "true", "yes") } ?: true
 
 fun escapeJavaString(value: String): String =
     value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "")
@@ -46,11 +59,18 @@ android {
 
     buildTypes {
         debug {
-            buildConfigField("boolean", "USE_TEST_DC", "true")
+            buildConfigField("boolean", "USE_TEST_DC", "$debugUseTestDc")
         }
         release {
             isMinifyEnabled = false
             buildConfigField("boolean", "USE_TEST_DC", "false")
+        }
+        // Release code (non-debuggable: no CheckJNI, fully AOT/JIT-optimized ART) signed with the
+        // local debug key so it can be installed over the debug APK. `./gradlew installFast`.
+        create("fast") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
     }
 

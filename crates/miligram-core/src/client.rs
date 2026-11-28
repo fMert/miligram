@@ -1515,6 +1515,7 @@ impl MiligramClient {
                 chat_id,
                 None,
                 trimmed,
+                None,
                 limit.clamp(1, 50),
             ))
             .await?;
@@ -1527,6 +1528,42 @@ impl MiligramClient {
             let mut st = self.inner.state.write().expect("state lock");
             for m in &mut out {
                 let _ = st.enrich_message(m, false);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Messages pinned in a chat, newest first (TDLib `searchMessagesFilterPinned`).
+    pub async fn get_pinned_messages(
+        &self,
+        chat_id: i64,
+        limit: u32,
+    ) -> Result<Vec<MessageItem>, MiligramError> {
+        let resp = self
+            .inner
+            .request(tdlib_json::build_search_chat_messages(
+                chat_id,
+                None,
+                "",
+                Some("searchMessagesFilterPinned"),
+                limit.clamp(1, 100),
+            ))
+            .await?;
+        let mut out: Vec<MessageItem> = resp
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(tdlib_json::parse_message).collect())
+            .unwrap_or_default();
+        let missing: Vec<(Option<i64>, Option<i32>)> = {
+            let mut st = self.inner.state.write().expect("state lock");
+            out.iter_mut().map(|m| st.enrich_message(m, true)).collect()
+        };
+        for (uid, fid) in missing {
+            if let Some(uid) = uid {
+                let _ = self.inner.send_fire_and_forget(tdlib_json::build_get_user(uid));
+            }
+            if let Some(fid) = fid {
+                let _ = self.inner.send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
             }
         }
         Ok(out)
@@ -2524,12 +2561,13 @@ mod tests {
             "date": 1_700_000_000,
             "content": {
                 "@type": "messagePhoto",
-                "photo": { "sizes": [{ "width": 600, "height": 1200, "photo": { "id": 55, "size": 204800, "local": { "is_downloading_completed": false, "path": "" } } }] },
+                "photo": { "minithumbnail": { "width": 20, "height": 40, "data": "/9j/AA==" }, "sizes": [{ "width": 600, "height": 1200, "photo": { "id": 55, "size": 204800, "local": { "is_downloading_completed": false, "path": "" } } }] },
                 "caption": { "text": "" }
             }
         }))
         .unwrap();
         assert_eq!(msg.media_kind, MediaKind::Photo);
+        assert_eq!(msg.media_minithumbnail.as_deref(), Some(&[0xFF, 0xD8, 0xFF, 0x00][..]));
         assert_eq!(msg.text, ""); // No ugly "[Photo]" in message bubble!
         let bounds = fit_media_bounds(msg.media_width, msg.media_height, 320, 280);
         assert_eq!(bounds.width, 140);
