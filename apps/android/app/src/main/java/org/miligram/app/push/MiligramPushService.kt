@@ -2,9 +2,11 @@ package org.miligram.app.push
 
 import android.app.Activity
 import android.content.Context
+import kotlinx.coroutines.launch
 import org.miligram.app.MiligramSession
 import org.miligram.app.NotificationMode
 import org.miligram.app.PushEndpointInfo
+import org.miligram.app.R
 import org.miligram.app.sync.MiligramSyncService
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.PushService
@@ -33,21 +35,20 @@ class MiligramPushService : PushService() {
     }
 
     override fun onMessage(message: PushMessage, instance: String) {
-        MiligramSession.init(applicationContext)
-        val preview = if (message.decrypted) {
-            message.content.decodeToString().take(180).ifBlank { "New Telegram message" }
-        } else {
-            "New encrypted Telegram notification"
+        if (!message.decrypted) return
+        val payload = message.content.decodeToString()
+        // TDLib fetches the update; the message notification is posted via CoreEvent.MessageReceived.
+        MiligramSession.scope.launch {
+            val client = MiligramSession.ensureConnected(applicationContext) ?: return@launch
+            runCatching { client.processPushNotification(payload) }
         }
-        MiligramSession.postMessageNotification(applicationContext, "Miligram", preview)
-        MiligramSession.requestSyncRefresh()
     }
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {
         MiligramSession.init(applicationContext)
         MiligramSession.updateNotificationMode(
             NotificationMode.FOREGROUND_SYNC,
-            "UnifiedPush failed ($reason); using fallback sync",
+            getString(R.string.notif_up_failed, reason.toString()),
         )
         MiligramSyncService.start(applicationContext)
     }
@@ -56,7 +57,7 @@ class MiligramPushService : PushService() {
         MiligramSession.init(applicationContext)
         MiligramSession.updateNotificationMode(
             NotificationMode.FOREGROUND_SYNC,
-            "UnifiedPush unregistered; using fallback sync",
+            getString(R.string.notif_up_unregistered),
         )
         MiligramSyncService.start(applicationContext)
     }
@@ -64,7 +65,7 @@ class MiligramPushService : PushService() {
     override fun onTempUnavailable(instance: String) {
         MiligramSession.updateNotificationMode(
             NotificationMode.UNIFIED_PUSH,
-            "UnifiedPush temporarily unavailable",
+            getString(R.string.notif_up_temp_unavailable),
         )
     }
 
@@ -81,7 +82,7 @@ class MiligramPushService : PushService() {
             if (distributors.isEmpty()) {
                 MiligramSession.updateNotificationMode(
                     NotificationMode.FOREGROUND_SYNC,
-                    "No UnifiedPush distributor; fallback sync active",
+                    activity.getString(R.string.notif_no_distributor),
                 )
                 MiligramSyncService.start(activity)
                 return
@@ -91,13 +92,13 @@ class MiligramPushService : PushService() {
                 if (success) {
                     MiligramSession.updateNotificationMode(
                         NotificationMode.UNIFIED_PUSH,
-                        "Registering with UnifiedPush...",
+                        activity.getString(R.string.notif_up_registering),
                     )
                     UnifiedPush.register(activity)
                 } else {
                     MiligramSession.updateNotificationMode(
                         NotificationMode.FOREGROUND_SYNC,
-                        "No distributor selected; fallback sync active",
+                        activity.getString(R.string.notif_no_distributor_selected),
                     )
                     MiligramSyncService.start(activity)
                 }

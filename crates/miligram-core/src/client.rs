@@ -17,7 +17,7 @@ use crate::config::{ClientConfig, UserPreferences};
 use crate::error::MiligramError;
 use crate::models::{
     AuthState, ChatDetails, ChatKind, ChatSummary, CoreEvent, CoreSnapshot, ForumTopicSummary,
-    GroupMemberItem, MessageItem, UserProfile,
+    GroupMemberItem, MessageDeliveryState, MessageItem, UserProfile,
 };
 use crate::state::{current_local_date, CoreState};
 use crate::tdlib_ffi::{DynamicTdlib, TdTransport};
@@ -25,6 +25,16 @@ use crate::tdlib_json;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const CHAT_LIST_COALESCE: Duration = Duration::from_millis(100);
+/// Fixed `@extra` tags for fire-and-forget requests whose responses need special handling.
+const EXTRA_GET_ME: &str = "mg-get-me";
+const EXTRA_ME_FULL_INFO: &str = "mg-me-full-info";
+const EXTRA_TDLIB_PARAMS: &str = "mg-tdlib-params";
+
+fn tagged(mut payload: Value, tag: &str) -> Value {
+    payload["@extra"] = Value::String(tag.to_string());
+    payload
+}
 
 #[uniffi::export(callback_interface)]
 pub trait CoreEventListener: Send + Sync {
@@ -57,9 +67,18 @@ struct Inner {
     started: AtomicBool,
     shutdown_flag: AtomicBool,
     closed_notify: Notify,
+    chats_dirty: AtomicBool,
+    chats_notify: Notify,
 }
 
 impl Inner {
+    /// Request a coalesced `ChatListUpdated`; the emitter task spawned in `start()` sends it.
+    fn mark_chats_dirty(&self) {
+        if !self.chats_dirty.swap(true, Ordering::SeqCst) {
+            self.chats_notify.notify_one();
+        }
+    }
+
     fn emit(&self, event: CoreEvent) {
         let _ = self.events_tx.send(event.clone());
         let listeners = self.listeners.read().expect("listeners lock").clone();
@@ -68,7 +87,7 @@ impl Inner {
         }
     }
 
-    fn send_raw(&self, mut payload: Value) -> Result<Option<oneshot::Receiver<Value>>, MiligramError> {
+    fn send_raw(&self, mut payload: Value) -> Result<(String, oneshot::Receiver<Value>), MiligramError> {
         let client_id = self.client_id.load(Ordering::SeqCst);
         if client_id == 0 {
             return Err(MiligramError::NotStarted);
@@ -78,16 +97,26 @@ impl Inner {
             obj.insert("@extra".to_string(), Value::String(extra.clone()));
         }
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .expect("pending lock")
-            .insert(extra, tx);
-
         let serialized = serde_json::to_string(&payload).map_err(|e| MiligramError::Serialization {
             detail: e.to_string(),
         })?;
+        self.pending
+            .lock()
+            .expect("pending lock")
+            .insert(extra.clone(), tx);
         self.transport.send(client_id, &serialized);
-        Ok(Some(rx))
+        Ok((extra, rx))
+    }
+
+    /// Turn user-typed Markdown into a TDLib `formattedText` via synchronous `parseMarkdown`;
+    /// falls back to plain text when TDLib can't parse it.
+    fn formatted_text(&self, text: &str) -> Value {
+        serde_json::to_string(&tdlib_json::build_parse_markdown(text))
+            .ok()
+            .and_then(|req| self.transport.execute(&req))
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(|v| v.get("@type").and_then(Value::as_str) == Some("formattedText"))
+            .unwrap_or_else(|| tdlib_json::plain_formatted_text(text))
     }
 
     fn send_fire_and_forget(&self, payload: Value) -> Result<(), MiligramError> {
@@ -106,14 +135,17 @@ impl Inner {
         if self.shutdown_flag.load(Ordering::SeqCst) {
             return Err(MiligramError::Shutdown);
         }
-        let rx = self.send_raw(payload)?.ok_or(MiligramError::NotStarted)?;
-        let resp = tokio::time::timeout(REQUEST_TIMEOUT, rx)
-            .await
-            .map_err(|_| MiligramError::TdlibError {
-                code: 408,
-                message: "Timed out waiting for TDLib response".to_string(),
-            })?
-            .map_err(|_| MiligramError::Shutdown)?;
+        let (extra, rx) = self.send_raw(payload)?;
+        let resp = match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+            Ok(r) => r.map_err(|_| MiligramError::Shutdown)?,
+            Err(_) => {
+                self.pending.lock().expect("pending lock").remove(&extra);
+                return Err(MiligramError::TdlibError {
+                    code: 408,
+                    message: "Timed out waiting for TDLib response".to_string(),
+                });
+            }
+        };
 
         if resp.get("@type").and_then(Value::as_str) == Some("error") {
             let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1) as i32;
@@ -136,7 +168,8 @@ impl Inner {
             }
         };
 
-        if let Some(extra) = val.get("@extra").and_then(Value::as_str) {
+        let extra = val.get("@extra").and_then(Value::as_str);
+        if let Some(extra) = extra {
             if let Some(tx) = self.pending.lock().expect("pending lock").remove(extra) {
                 let _ = tx.send(val.clone());
                 return;
@@ -163,7 +196,10 @@ impl Inner {
                         self.emit(CoreEvent::AuthStateChanged { state: new_state });
 
                         if should_send_params {
-                            let params = tdlib_json::build_set_tdlib_parameters(&self.config);
+                            let params = tagged(
+                                tdlib_json::build_set_tdlib_parameters(&self.config),
+                                EXTRA_TDLIB_PARAMS,
+                            );
                             if let Err(err) = self.send_fire_and_forget(params) {
                                 self.emit(CoreEvent::ErrorOccurred {
                                     message: err.to_string(),
@@ -171,7 +207,8 @@ impl Inner {
                             }
                         }
                         if is_ready {
-                            let _ = self.send_fire_and_forget(tdlib_json::build_get_me());
+                            let _ = self
+                                .send_fire_and_forget(tagged(tdlib_json::build_get_me(), EXTRA_GET_ME));
                         }
                         if is_closed {
                             self.closed_notify.notify_waiters();
@@ -208,15 +245,20 @@ impl Inner {
                     Some(&val)
                 };
                 if let Some(chat) = chat_obj.and_then(tdlib_json::parse_chat) {
-                    let (chats, need_avatar) = {
+                    let (use_default, own_muted) = tdlib_json::parse_chat_mute(
+                        chat_obj.and_then(|c| c.get("notification_settings")),
+                    );
+                    let need_avatar = {
                         let mut st = self.state.write().expect("state lock");
+                        let chat_id = chat.id;
                         let fid = st.upsert_chat(chat);
-                        (st.sorted_chats(), fid)
+                        st.set_chat_mute(chat_id, use_default, own_muted);
+                        fid
                     };
                     if let Some(fid) = need_avatar {
                         let _ = self.send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
                     }
-                    self.emit(CoreEvent::ChatListUpdated { chats });
+                    self.mark_chats_dirty();
                 }
             }
             "updateChatPosition" => {
@@ -232,12 +274,11 @@ impl Inner {
                             .get("is_pinned")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let chats = {
-                            let mut st = self.state.write().expect("state lock");
-                            st.update_chat_position(chat_id, list_ty, folder_id, order, is_pinned);
-                            st.sorted_chats()
-                        };
-                        self.emit(CoreEvent::ChatListUpdated { chats });
+                        self.state
+                            .write()
+                            .expect("state lock")
+                            .update_chat_position(chat_id, list_ty, folder_id, order, is_pinned);
+                        self.mark_chats_dirty();
                     }
                 }
             }
@@ -252,7 +293,7 @@ impl Inner {
                         .and_then(tdlib_json::json_i64)
                         .unwrap_or(0);
                     let positions = val.get("positions").and_then(Value::as_array);
-                    let chats = {
+                    {
                         let mut st = self.state.write().expect("state lock");
                         if let Some(arr) = positions {
                             for pos in arr {
@@ -276,9 +317,8 @@ impl Inner {
                         if let Some(p) = preview {
                             st.update_chat_last_message(chat_id, p, ts);
                         }
-                        st.sorted_chats()
-                    };
-                    self.emit(CoreEvent::ChatListUpdated { chats });
+                    }
+                    self.mark_chats_dirty();
                 }
             }
             "updateChatReadInbox" => {
@@ -287,12 +327,11 @@ impl Inner {
                         .get("unread_count")
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as u32;
-                    let chats = {
-                        let mut st = self.state.write().expect("state lock");
-                        st.update_chat_unread_count(chat_id, unread_count);
-                        st.sorted_chats()
-                    };
-                    self.emit(CoreEvent::ChatListUpdated { chats });
+                    self.state
+                        .write()
+                        .expect("state lock")
+                        .update_chat_unread_count(chat_id, unread_count);
+                    self.mark_chats_dirty();
                 }
             }
             "updateChatReadOutbox" => {
@@ -316,29 +355,44 @@ impl Inner {
             }
             "updateChatNotificationSettings" => {
                 if let Some(chat_id) = val.get("chat_id").and_then(tdlib_json::json_i64) {
-                    let is_muted = val
-                        .get("notification_settings")
-                        .and_then(|n| n.get("mute_for"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        > 0;
-                    let chats = {
-                        let mut st = self.state.write().expect("state lock");
-                        st.update_chat_muted(chat_id, is_muted);
-                        st.sorted_chats()
-                    };
-                    self.emit(CoreEvent::ChatListUpdated { chats });
+                    let (use_default, own_muted) =
+                        tdlib_json::parse_chat_mute(val.get("notification_settings"));
+                    self.state
+                        .write()
+                        .expect("state lock")
+                        .set_chat_mute(chat_id, use_default, own_muted);
+                    self.mark_chats_dirty();
+                }
+            }
+            "updateScopeNotificationSettings" => {
+                let scope = match val
+                    .get("scope")
+                    .and_then(|s| s.get("@type"))
+                    .and_then(Value::as_str)
+                {
+                    Some("notificationSettingsScopePrivateChats") => 0,
+                    Some("notificationSettingsScopeGroupChats") => 1,
+                    Some("notificationSettingsScopeChannelChats") => 2,
+                    _ => return,
+                };
+                let muted = val
+                    .get("notification_settings")
+                    .and_then(|n| n.get("mute_for"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    > 0;
+                if self.state.write().expect("state lock").set_scope_mute(scope, muted) {
+                    self.mark_chats_dirty();
                 }
             }
             "updateChatDraftMessage" => {
                 if let Some(chat_id) = val.get("chat_id").and_then(tdlib_json::json_i64) {
                     let draft = tdlib_json::parse_draft_text(val.get("draft_message"));
-                    let chats = {
-                        let mut st = self.state.write().expect("state lock");
-                        st.update_chat_draft(chat_id, draft);
-                        st.sorted_chats()
-                    };
-                    self.emit(CoreEvent::ChatListUpdated { chats });
+                    self.state
+                        .write()
+                        .expect("state lock")
+                        .update_chat_draft(chat_id, draft);
+                    self.mark_chats_dirty();
                 }
             }
             "updateChatAction" => {
@@ -362,28 +416,24 @@ impl Inner {
                         }
                         act.to_string()
                     });
-                    let chats = {
-                        let mut st = self.state.write().expect("state lock");
-                        st.update_chat_typing(chat_id, status.clone());
-                        st.sorted_chats()
-                    };
+                    self.state
+                        .write()
+                        .expect("state lock")
+                        .update_chat_typing(chat_id, status.clone());
                     self.emit(CoreEvent::TypingUpdated { chat_id, status });
-                    self.emit(CoreEvent::ChatListUpdated { chats });
+                    self.mark_chats_dirty();
                 }
             }
             "updateUserStatus" => {
                 if let Some(uid) = val.get("user_id").and_then(tdlib_json::json_i64) {
                     let status_text = tdlib_json::parse_user_status(val.get("status"));
-                    let chats = {
-                        let mut st = self.state.write().expect("state lock");
-                        if st.update_user_status(uid, status_text) {
-                            Some(st.sorted_chats())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(chats) = chats {
-                        self.emit(CoreEvent::ChatListUpdated { chats });
+                    let changed = self
+                        .state
+                        .write()
+                        .expect("state lock")
+                        .update_user_status(uid, status_text);
+                    if changed {
+                        self.mark_chats_dirty();
                     }
                 }
             }
@@ -417,10 +467,9 @@ impl Inner {
                     Some(&val)
                 };
                 if let Some(profile) = user_obj.and_then(tdlib_json::parse_user_profile) {
-                    let is_me_response =
-                        ty == "user" && self.state.read().expect("state lock").me.is_none();
+                    let is_me_response = ty == "user" && extra == Some(EXTRA_GET_ME);
                     let me_uid = profile.id;
-                    let (updates, chats_out, need_avatar, me_out) = {
+                    let (updates, chat_changed, need_avatar, me_out) = {
                         let mut st = self.state.write().expect("state lock");
                         if is_me_response {
                             st.me = Some(profile.clone());
@@ -430,17 +479,15 @@ impl Inner {
                             .into_iter()
                             .map(|cid| (cid, st.messages_for_chat(cid)))
                             .collect();
-                        let chats_out = if chat_changed {
-                            Some(st.sorted_chats())
-                        } else {
-                            None
-                        };
                         let me_out = if is_me_response { st.me.clone() } else { None };
-                        (msg_updates, chats_out, fid, me_out)
+                        (msg_updates, chat_changed, fid, me_out)
                     };
                     if is_me_response {
                         // Fetch full info immediately so `me.birthday` and `me.bio` are populated.
-                        let _ = self.send_fire_and_forget(tdlib_json::build_get_user_full_info(me_uid));
+                        let _ = self.send_fire_and_forget(tagged(
+                            tdlib_json::build_get_user_full_info(me_uid),
+                            EXTRA_ME_FULL_INFO,
+                        ));
                     }
                     if let Some(fid) = need_avatar {
                         let _ = self.send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
@@ -448,16 +495,15 @@ impl Inner {
                     if let Some(me) = me_out {
                         self.emit(CoreEvent::ProfileUpdated { profile: me });
                     }
-                    if let Some(chats) = chats_out {
-                        self.emit(CoreEvent::ChatListUpdated { chats });
+                    if chat_changed {
+                        self.mark_chats_dirty();
                     }
                     for (chat_id, messages) in updates {
                         self.emit(CoreEvent::MessagesUpdated { chat_id, messages });
                     }
                 }
             }
-            "userFullInfo" => {
-                // Response to fire-and-forget getUserFullInfo(me.id)
+            "userFullInfo" if extra == Some(EXTRA_ME_FULL_INFO) => {
                 let me_id = self.state.read().expect("state lock").me.as_ref().map(|u| u.id);
                 if let Some(uid) = me_id {
                     let bio = val
@@ -500,27 +546,22 @@ impl Inner {
                         });
                     }
                     if let Some(path) = local_path {
-                        let (chats_out, msg_updates, me_out) = {
+                        let (chats_changed, msg_updates, me_out) = {
                             let mut st = self.state.write().expect("state lock");
                             let (chats_changed, affected, me_changed) =
                                 st.update_file_path(file_id, path);
-                            let chats_out = if chats_changed {
-                                Some(st.sorted_chats())
-                            } else {
-                                None
-                            };
                             let msg_updates: Vec<(i64, Vec<MessageItem>)> = affected
                                 .into_iter()
                                 .map(|cid| (cid, st.messages_for_chat(cid)))
                                 .collect();
                             let me_out = if me_changed { st.me.clone() } else { None };
-                            (chats_out, msg_updates, me_out)
+                            (chats_changed, msg_updates, me_out)
                         };
                         if let Some(profile) = me_out {
                             self.emit(CoreEvent::ProfileUpdated { profile });
                         }
-                        if let Some(chats) = chats_out {
-                            self.emit(CoreEvent::ChatListUpdated { chats });
+                        if chats_changed {
+                            self.mark_chats_dirty();
                         }
                         for (chat_id, messages) in msg_updates {
                             self.emit(CoreEvent::MessagesUpdated { chat_id, messages });
@@ -635,7 +676,37 @@ impl Inner {
                     });
                 }
             }
+            "updateMessageSendFailed" => {
+                if let (Some(old_id), Some(mut message)) = (
+                    val.get("old_message_id").and_then(tdlib_json::json_i64),
+                    val.get("message").and_then(tdlib_json::parse_message),
+                ) {
+                    if let Some(reason) = val
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                    {
+                        message.delivery_state = MessageDeliveryState::Failed {
+                            reason: reason.to_string(),
+                        };
+                    }
+                    let chat_id = message.chat_id;
+                    let updated = {
+                        let mut st = self.state.write().expect("state lock");
+                        st.reconcile_send_succeeded(old_id, message)
+                    };
+                    self.emit(CoreEvent::MessagesUpdated {
+                        chat_id,
+                        messages: updated,
+                    });
+                }
+            }
             "updateDeleteMessages" => {
+                // `from_cache` = TDLib merely unloaded them from memory; keep them in the UI.
+                let flag = |k: &str| val.get(k).and_then(Value::as_bool).unwrap_or(false);
+                if flag("from_cache") || !flag("is_permanent") {
+                    return;
+                }
                 if let Some(chat_id) = val.get("chat_id").and_then(tdlib_json::json_i64) {
                     let ids: Vec<i64> = val
                         .get("message_ids")
@@ -660,7 +731,13 @@ impl Inner {
                     .and_then(Value::as_str)
                     .unwrap_or("TDLib error")
                     .to_string();
-                self.emit(CoreEvent::ErrorOccurred { message: msg });
+                // Errors of untracked fire-and-forget calls (getUser, downloadFile, ...) aren't
+                // user-actionable; only surface the ones we tagged as important.
+                if extra == Some(EXTRA_TDLIB_PARAMS) {
+                    self.emit(CoreEvent::ErrorOccurred { message: msg });
+                } else {
+                    warn!("TDLib error for {:?}: {msg}", extra);
+                }
             }
             _ => {}
         }
@@ -709,6 +786,8 @@ impl MiligramClient {
             started: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
             closed_notify: Notify::new(),
+            chats_dirty: AtomicBool::new(false),
+            chats_notify: Notify::new(),
         });
 
         Ok(Arc::new(Self {
@@ -755,6 +834,23 @@ impl MiligramClient {
         self.runtime.handle().spawn(async move {
             while let Some(raw) = raw_rx.recv().await {
                 inner_dispatch.handle_incoming_json(&raw);
+            }
+        });
+
+        let inner_chats = Arc::clone(&self.inner);
+        self.runtime.handle().spawn(async move {
+            loop {
+                inner_chats.chats_notify.notified().await;
+                // ponytail: trailing-edge coalescing, at most one full ChatListUpdated per 100ms;
+                // send per-chat deltas if even that is too heavy for huge lists.
+                tokio::time::sleep(CHAT_LIST_COALESCE).await;
+                if inner_chats.shutdown_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Clear before reading state so a concurrent update re-arms the next flush.
+                inner_chats.chats_dirty.store(false, Ordering::SeqCst);
+                let chats = inner_chats.state.read().expect("state lock").sorted_chats();
+                inner_chats.emit(CoreEvent::ChatListUpdated { chats });
             }
         });
 
@@ -828,12 +924,8 @@ impl MiligramClient {
     }
 
     pub fn update_preferences(&self, prefs: UserPreferences) {
-        let chats = {
-            let mut st = self.inner.state.write().expect("state lock");
-            st.preferences = prefs;
-            st.sorted_chats()
-        };
-        self.inner.emit(CoreEvent::ChatListUpdated { chats });
+        self.inner.state.write().expect("state lock").preferences = prefs;
+        self.inner.mark_chats_dirty();
     }
 
     pub fn register_event_listener(&self, listener: Box<dyn CoreEventListener>) {
@@ -1253,17 +1345,18 @@ impl MiligramClient {
         let chat = tdlib_json::parse_chat(&resp).ok_or_else(|| MiligramError::Serialization {
             detail: "Unexpected createPrivateChat response".to_string(),
         })?;
-        let (chats, fid) = {
-            let mut st = self.inner.state.write().expect("state lock");
-            let fid = st.upsert_chat(chat.clone());
-            (st.sorted_chats(), fid)
-        };
+        let fid = self
+            .inner
+            .state
+            .write()
+            .expect("state lock")
+            .upsert_chat(chat.clone());
         if let Some(fid) = fid {
             let _ = self
                 .inner
                 .send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
         }
-        self.inner.emit(CoreEvent::ChatListUpdated { chats });
+        self.inner.mark_chats_dirty();
         Ok(chat)
     }
 
@@ -1311,17 +1404,18 @@ impl MiligramClient {
         let chat = tdlib_json::parse_chat(&resp).ok_or_else(|| MiligramError::Serialization {
             detail: "Unexpected createNewSupergroupChat response".to_string(),
         })?;
-        let (chats, fid) = {
-            let mut st = self.inner.state.write().expect("state lock");
-            let fid = st.upsert_chat(chat.clone());
-            (st.sorted_chats(), fid)
-        };
+        let fid = self
+            .inner
+            .state
+            .write()
+            .expect("state lock")
+            .upsert_chat(chat.clone());
         if let Some(fid) = fid {
             let _ = self
                 .inner
                 .send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
         }
-        self.inner.emit(CoreEvent::ChatListUpdated { chats });
+        self.inner.mark_chats_dirty();
         Ok(chat)
     }
 
@@ -1453,12 +1547,12 @@ impl MiligramClient {
         self.inner
             .request(tdlib_json::build_set_chat_muted(chat_id, muted))
             .await?;
-        let chats = {
-            let mut st = self.inner.state.write().expect("state lock");
-            st.update_chat_muted(chat_id, muted);
-            st.sorted_chats()
-        };
-        self.inner.emit(CoreEvent::ChatListUpdated { chats });
+        self.inner
+            .state
+            .write()
+            .expect("state lock")
+            .set_chat_mute(chat_id, false, muted);
+        self.inner.mark_chats_dirty();
         Ok(())
     }
 
@@ -1556,6 +1650,11 @@ impl MiligramClient {
 
     pub async fn close_chat(&self, chat_id: i64) -> Result<(), MiligramError> {
         self.inner
+            .state
+            .write()
+            .expect("state lock")
+            .trim_chat_messages(chat_id);
+        self.inner
             .request(tdlib_json::build_close_chat(chat_id))
             .await?;
         Ok(())
@@ -1618,10 +1717,13 @@ impl MiligramClient {
                 message: "Edited text must not be empty".to_string(),
             });
         }
+        let formatted = self.inner.formatted_text(trimmed);
         let resp = self
             .inner
             .request(tdlib_json::build_edit_message_text(
-                chat_id, message_id, trimmed,
+                chat_id,
+                message_id,
+                formatted.clone(),
             ))
             .await?;
         if let Some(msg) = tdlib_json::parse_message(&resp) {
@@ -1637,12 +1739,18 @@ impl MiligramClient {
             });
             Ok(msg)
         } else {
+            let plain = formatted
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or(trimmed)
+                .to_string();
+            let entities = tdlib_json::parse_formatted_entities(Some(&formatted), &plain);
             if let Some(updated) = self
                 .inner
                 .state
                 .write()
                 .expect("state lock")
-                .update_message_content(chat_id, message_id, trimmed.to_string(), Vec::new(), true)
+                .update_message_content(chat_id, message_id, plain, entities, true)
             {
                 self.inner.emit(CoreEvent::MessagesUpdated {
                     chat_id,
@@ -1680,7 +1788,7 @@ impl MiligramClient {
                 chat_id,
                 topic_id,
                 file_path.trim(),
-                caption.trim(),
+                self.inner.formatted_text(caption.trim()),
             ))
             .await?;
         let msg = tdlib_json::parse_message(&resp).ok_or_else(|| MiligramError::Serialization {
@@ -1722,7 +1830,7 @@ impl MiligramClient {
                 chat_id,
                 topic_id,
                 file_path.trim(),
-                caption.trim(),
+                self.inner.formatted_text(caption.trim()),
             ))
             .await?;
         let msg = tdlib_json::parse_message(&resp).ok_or_else(|| MiligramError::Serialization {
@@ -1899,6 +2007,14 @@ impl MiligramClient {
         Ok(receiver_id)
     }
 
+    /// Hand a raw push payload (e.g. FCM data JSON) to TDLib's `processPushNotification`.
+    pub async fn process_push_notification(&self, payload: String) -> Result<(), MiligramError> {
+        self.inner
+            .request(tdlib_json::build_process_push_notification(&payload))
+            .await?;
+        Ok(())
+    }
+
     pub async fn log_out(&self) -> Result<(), MiligramError> {
         self.inner.request(tdlib_json::build_log_out()).await?;
         Ok(())
@@ -1908,17 +2024,19 @@ impl MiligramClient {
         if self.inner.shutdown_flag.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.inner.chats_notify.notify_one(); // wake the chat-list emitter so it exits
 
         if self.inner.started.load(Ordering::SeqCst) {
             let already_closed = self.inner.state.read().expect("state lock").auth_state
                 == AuthState::Closed;
             if !already_closed {
+                // Register for the Closed notification before sending `close`, so a fast
+                // `notify_waiters()` can't slip in before we start waiting.
+                let closed = self.inner.closed_notify.notified();
+                tokio::pin!(closed);
+                closed.as_mut().enable();
                 let _ = self.inner.send_fire_and_forget(tdlib_json::build_close());
-                let _ = tokio::time::timeout(
-                    SHUTDOWN_WAIT_TIMEOUT,
-                    self.inner.closed_notify.notified(),
-                )
-                .await;
+                let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, closed).await;
             }
             {
                 let mut st = self.inner.state.write().expect("state lock");
@@ -2051,9 +2169,7 @@ impl MiligramClient {
             .expect("state lock")
             .chats_for_folder(folder_id, archived);
         if folder_id.is_none() && !archived {
-            self.inner.emit(CoreEvent::ChatListUpdated {
-                chats: chats.clone(),
-            });
+            self.inner.mark_chats_dirty();
         }
         Ok(chats)
     }
@@ -2078,12 +2194,18 @@ impl MiligramClient {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
+        let formatted = self.inner.formatted_text(trimmed);
+        let plain = formatted
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or(trimmed)
+            .to_string();
         let (optimistic, snapshot_msgs) = {
             let mut st = self.inner.state.write().expect("state lock");
             let item = st.insert_optimistic_message(
                 chat_id,
                 topic_id,
-                trimmed.to_string(),
+                plain,
                 reply_to_message_id,
                 now_secs,
             );
@@ -2101,7 +2223,7 @@ impl MiligramClient {
             .request(tdlib_json::build_send_text_message(
                 chat_id,
                 topic_id,
-                trimmed,
+                formatted,
                 reply_to_message_id,
             ))
             .await
@@ -2139,6 +2261,7 @@ impl MiligramClient {
 impl Drop for MiligramClient {
     fn drop(&mut self) {
         self.inner.shutdown_flag.store(true, Ordering::SeqCst);
+        self.inner.chats_notify.notify_one();
         if self.inner.started.load(Ordering::SeqCst) {
             let _ = self.inner.send_fire_and_forget(tdlib_json::build_close());
         }
@@ -2148,7 +2271,7 @@ impl Drop for MiligramClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{MediaKind, TextSpanKind};
+    use crate::models::{FormattedSpan, MediaKind, TextSpanKind};
     use crate::state::{fit_media_bounds, format_file_size, render_rich_text};
     use serde_json::json;
     use std::collections::VecDeque;
@@ -2376,15 +2499,21 @@ mod tests {
 
     #[test]
     fn markdown_links_media_bounds_and_clean_photo_body() {
-        let r = render_rich_text(
-            "## ORTAK KURALLAR\n**Kullanım:** See https://example.com/a and `code`.".into(),
-            vec![],
-        );
-        assert!(r.plain_text.contains("ORTAK KURALLAR"));
-        assert!(!r.plain_text.contains("**"));
-        assert!(r.spans.iter().any(|s| s.kind == TextSpanKind::Heading));
-        assert!(r.spans.iter().any(|s| s.kind == TextSpanKind::Bold));
-        assert!(r.spans.iter().any(|s| s.kind == TextSpanKind::Code));
+        // Received text is never rewritten: no homemade Markdown parsing.
+        for raw in ["2*3*4 = 24", "# 1 numara", "**not bold** `x`"] {
+            let r = render_rich_text(raw.into(), vec![]);
+            assert_eq!(r.plain_text, raw);
+            assert!(r.spans.is_empty());
+        }
+        // A hidden text_url link that is the only entity survives; bare URLs elsewhere autolink.
+        let hidden = FormattedSpan {
+            start: 0,
+            end: 4,
+            kind: TextSpanKind::Link,
+            url: Some("https://hidden.example".into()),
+        };
+        let r = render_rich_text("here https://example.com/a.".into(), vec![hidden.clone()]);
+        assert_eq!(r.spans[0], hidden);
         assert!(r.spans.iter().any(|s| s.kind == TextSpanKind::Link
             && s.url.as_deref() == Some("https://example.com/a")));
 
@@ -2406,5 +2535,161 @@ mod tests {
         assert_eq!(bounds.width, 140);
         assert_eq!(bounds.height, 280);
         assert_eq!(format_file_size(msg.media_size_bytes), "200.0 KB");
+    }
+
+    fn chat_json(id: i64, ty: Value, positions: Value, notif: Value) -> Value {
+        json!({
+            "@type": "updateNewChat",
+            "chat": { "id": id, "title": format!("c{id}"), "type": ty, "positions": positions,
+                      "notification_settings": notif }
+        })
+    }
+
+    fn feed(client: &MiligramClient, v: Value) {
+        client.inner.handle_incoming_json(&v.to_string());
+    }
+
+    #[test]
+    fn main_list_requires_positive_order_and_archive_moves_cleanly() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        let private = json!({ "@type": "chatTypePrivate", "user_id": 5 });
+        let main_pos = json!([{ "list": { "@type": "chatListMain" }, "order": "100" }]);
+        feed(&client, chat_json(1, private.clone(), main_pos, json!({})));
+        // e.g. a searchPublicChats result: known to TDLib but in no list.
+        feed(&client, chat_json(2, private.clone(), json!([]), json!({})));
+        let ids = |c: Vec<ChatSummary>| c.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(client.chats_for_folder(None, false)), vec![1]);
+
+        let pos = |list: &str, order: u64| {
+            json!({ "@type": "updateChatPosition", "chat_id": 1,
+                    "position": { "list": { "@type": list }, "order": order.to_string(), "is_pinned": false } })
+        };
+        // Main -> Archive (main removal first), then Archive removal (e.g. left the group).
+        feed(&client, pos("chatListMain", 0));
+        feed(&client, pos("chatListArchive", 50));
+        assert!(ids(client.chats_for_folder(None, false)).is_empty());
+        assert_eq!(ids(client.chats_for_folder(None, true)), vec![1]);
+        feed(&client, pos("chatListArchive", 0));
+        assert!(ids(client.chats_for_folder(None, true)).is_empty());
+        assert!(ids(client.chats_for_folder(None, false)).is_empty());
+        // Archive -> Main with main added first: the stale archive removal must not clobber it.
+        feed(&client, pos("chatListArchive", 50));
+        feed(&client, pos("chatListMain", 70));
+        feed(&client, pos("chatListArchive", 0));
+        assert_eq!(ids(client.chats_for_folder(None, false)), vec![1]);
+        assert_eq!(client.chats_for_folder(None, false)[0].order, 70);
+    }
+
+    #[test]
+    fn scope_mute_applies_to_default_chats_only() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        let group = json!({ "@type": "chatTypeBasicGroup", "basic_group_id": 7 });
+        let main_pos = json!([{ "list": { "@type": "chatListMain" }, "order": "100" }]);
+        feed(&client, chat_json(1, group.clone(), main_pos.clone(),
+            json!({ "use_default_mute_for": true, "mute_for": 0 })));
+        feed(&client, chat_json(2, group, main_pos,
+            json!({ "use_default_mute_for": false, "mute_for": 0 })));
+        feed(&client, json!({
+            "@type": "updateScopeNotificationSettings",
+            "scope": { "@type": "notificationSettingsScopeGroupChats" },
+            "notification_settings": { "mute_for": 3600 }
+        }));
+        let muted = |id: i64| client.inner.state.read().unwrap().chats[&id].is_muted;
+        assert!(muted(1));
+        assert!(!muted(2));
+    }
+
+    #[test]
+    fn cache_deletes_ignored_send_failure_marked_and_untagged_user_not_me() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        let msg = |id: i64, state: Value| json!({
+            "id": id, "chat_id": 42, "is_outgoing": true, "date": 1, "sending_state": state,
+            "content": { "@type": "messageText", "text": { "text": "hi" } }
+        });
+        feed(&client, json!({ "@type": "updateNewMessage", "message": msg(5, Value::Null) }));
+        feed(&client, json!({ "@type": "updateDeleteMessages", "chat_id": 42,
+            "message_ids": [5], "is_permanent": false, "from_cache": true }));
+        assert_eq!(client.messages_for_chat(42).len(), 1);
+
+        feed(&client, json!({ "@type": "updateMessageSendFailed", "old_message_id": 5,
+            "message": msg(6, json!({ "@type": "messageSendingStateFailed" })),
+            "error": { "code": 400, "message": "CHAT_WRITE_FORBIDDEN" } }));
+        let msgs = client.messages_for_chat(42);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].delivery_state,
+            MessageDeliveryState::Failed { reason: "CHAT_WRITE_FORBIDDEN".into() });
+
+        feed(&client, json!({ "@type": "updateDeleteMessages", "chat_id": 42,
+            "message_ids": [6], "is_permanent": true, "from_cache": false }));
+        assert!(client.messages_for_chat(42).is_empty());
+
+        // A stray getUser response must not be mistaken for getMe.
+        feed(&client, json!({ "@type": "user", "id": 77, "first_name": "Other" }));
+        assert!(client.snapshot().me.is_none());
+        feed(&client, json!({ "@type": "user", "@extra": EXTRA_GET_ME, "id": 999, "first_name": "Me" }));
+        assert_eq!(client.snapshot().me.map(|m| m.id), Some(999));
+    }
+
+    #[tokio::test]
+    async fn chat_list_updates_are_coalesced_with_final_state() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        let mut rx = client.subscribe_events();
+        client.start().unwrap();
+        let private = json!({ "@type": "chatTypePrivate", "user_id": 5 });
+        let main_pos = json!([{ "list": { "@type": "chatListMain" }, "order": "100" }]);
+        for id in 1..=30 {
+            feed(&client, chat_json(id, private.clone(), main_pos.clone(), json!({})));
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let mut lists = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::ChatListUpdated { chats } = ev {
+                lists.push(chats.len());
+            }
+        }
+        assert!(!lists.is_empty() && lists.len() <= 2, "{lists:?}");
+        assert_eq!(lists.last(), Some(&30));
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn indexed_sender_and_file_resolution_and_tail_cap() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        let photo = |id: i64| json!({ "@type": "updateNewMessage", "message": {
+            "id": id, "chat_id": 42, "is_outgoing": false, "date": id,
+            "sender_id": { "@type": "messageSenderUser", "user_id": 5 },
+            "content": { "@type": "messagePhoto", "caption": { "text": "" },
+                "photo": { "sizes": [{ "width": 10, "height": 10,
+                    "photo": { "id": 55, "size": 1, "local": { "path": "" } } }] } } } });
+        feed(&client, photo(1));
+        assert_eq!(client.messages_for_chat(42)[0].sender_name, "User #5");
+        feed(&client, json!({ "@type": "updateUser", "user": { "id": 5, "first_name": "Ann" } }));
+        feed(&client, json!({ "@type": "updateFile", "file": { "id": 55,
+            "local": { "path": "/tmp/p.jpg", "is_downloading_completed": true } } }));
+        let m = &client.messages_for_chat(42)[0];
+        assert_eq!(m.sender_name, "Ann");
+        assert_eq!(m.media_path.as_deref(), Some("/tmp/p.jpg"));
+
+        // Never-opened chat: updateNewMessage keeps only the newest 50.
+        for id in 2..=80 {
+            feed(&client, photo(id));
+        }
+        let msgs = client.messages_for_chat(42);
+        assert_eq!(msgs.len(), 50);
+        assert_eq!(msgs.last().map(|m| m.id), Some(80));
+    }
+
+    #[test]
+    fn parse_markdown_falls_back_to_plain_text() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        // Mock `execute` answers `{"@type":"ok"}`, not a formattedText.
+        let ft = client.inner.formatted_text("**hi** 2*3");
+        assert_eq!(ft, tdlib_json::plain_formatted_text("**hi** 2*3"));
     }
 }

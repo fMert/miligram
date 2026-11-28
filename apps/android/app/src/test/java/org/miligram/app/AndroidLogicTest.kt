@@ -123,6 +123,10 @@ class AndroidLogicTest {
         assertEquals("12:00 ✓", MiligramLogic.messageMetaText(msg.copy(isRead = false, isEdited = false), "12:00"))
         assertEquals("12:00 (edited)", MiligramLogic.messageMetaText(msg.copy(isOutgoing = false), "12:00"))
 
+        // Pending local sends (id <= 0) never become the history cursor; empty/local-only -> no cursor.
+        assertEquals(7L, MiligramLogic.oldestServerMessageId(listOf(msg.copy(id = -3L), msg.copy(id = 7L), msg)))
+        assertEquals(null, MiligramLogic.oldestServerMessageId(listOf(msg.copy(id = -1L))))
+
         val videoMsg = msg.copy(mediaKind = MediaKind.VIDEO, mediaSizeBytes = 10_485_760L)
         assertEquals("▶ Download 10.0 MB", MiligramLogic.mediaDisplayLabel(videoMsg, false, false, "10.0 MB"))
         assertEquals("▶ Play 10.0 MB", MiligramLogic.mediaDisplayLabel(videoMsg, true, false, "10.0 MB"))
@@ -181,5 +185,30 @@ class AndroidLogicTest {
         )
         assertEquals("44 photos · 6 files · 3 links", MiligramLogic.formatMediaCounts(details))
         assertEquals("", MiligramLogic.formatMediaCounts(details.copy(photoCount = 0u, fileCount = 0u, linkCount = 0u)))
+    }
+
+    @Test
+    fun adapterHelpersFitMediaTimestampsAndBareUrls() {
+        assertEquals(280 to 200, fitMediaBox(0, 0, 500, 500))
+        assertEquals(260 to 130, fitMediaBox(1000, 500, 260, 260))
+        assertEquals(200 to 100, fitMediaBox(200, 100, 260, 260))
+        assertEquals(260 to 64, fitMediaBox(5000, 100, 260, 260))
+
+        val utc = java.time.ZoneId.of("UTC")
+        val now = java.time.ZonedDateTime.of(2026, 11, 28, 12, 0, 0, 0, utc).toEpochSecond()
+        val h = 3600L
+        assertEquals(ListTimeStyle.TIME, listTimeStyle(now - h, now, utc))
+        assertEquals(ListTimeStyle.WEEKDAY, listTimeStyle(now - 13 * h, now, utc))
+        assertEquals(ListTimeStyle.WEEKDAY, listTimeStyle(now - 6 * 24 * h, now, utc))
+        assertEquals(ListTimeStyle.DATE, listTimeStyle(now - 30 * 24 * h, now, utc))
+        assertEquals(ListTimeStyle.DATE_WITH_YEAR, listTimeStyle(now - 400 * 24 * h, now, utc))
+        // Same instant, different zone: 23:30 UTC is already tomorrow in Istanbul.
+        val late = now + 11 * h + 1800
+        assertEquals(localEpochDay(now, utc), localEpochDay(late, utc))
+        assertEquals(localEpochDay(now, utc) + 1, localEpochDay(late, java.time.ZoneId.of("Europe/Istanbul")))
+
+        val text = "see https://a.b/c. and (http://x.y/z) ok"
+        assertEquals(listOf("https://a.b/c", "http://x.y/z"), bareUrlRanges(text).map { text.substring(it) })
+        assertTrue(bareUrlRanges("no links here").isEmpty())
     }
 }

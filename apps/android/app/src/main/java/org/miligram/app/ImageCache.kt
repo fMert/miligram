@@ -9,9 +9,10 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.util.LruCache
 import android.widget.ImageView
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.min
 
@@ -19,9 +20,14 @@ import kotlin.math.min
  * Lightweight off-main-thread bitmap decoder + LruCache so RecyclerView stays locked at 60Hz.
  */
 object ImageCache {
-    private val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L)
+    private val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 6L)
         .toInt()
-        .coerceIn(4 * 1024, 16 * 1024)
+        .coerceIn(4 * 1024, 64 * 1024)
+
+    private val decodeDispatcher = Dispatchers.IO.limitedParallelism(4)
+
+    // Main-thread only (loadInto is always called from the UI thread).
+    private val inFlight = HashMap<String, Deferred<Bitmap?>>()
 
     private val cache = object : LruCache<String, Bitmap>(maxKb) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
@@ -54,20 +60,18 @@ object ImageCache {
         view.setImageDrawable(null)
         onResult?.invoke(false)
 
-        MiligramSession.scope.launch {
-            val decoded = decodeBitmap(path, targetPx, circular)
-            if (decoded != null) {
-                cache.put(key, decoded)
+        // ponytail: queued decodes for views scrolled away still run (no cancel); add per-view Job cancel if flings stall.
+        val pending = inFlight.getOrPut(key) {
+            MiligramSession.scope.async(decodeDispatcher) {
+                decodeBitmap(path, targetPx, circular)?.also { cache.put(key, it) }
             }
-            withContext(Dispatchers.Main) {
-                if (view.tag == key) {
-                    if (decoded != null) {
-                        view.setImageBitmap(decoded)
-                        onResult?.invoke(true)
-                    } else {
-                        onResult?.invoke(false)
-                    }
-                }
+        }
+        MiligramSession.scope.launch(Dispatchers.Main) {
+            val decoded = pending.await()
+            inFlight.remove(key, pending)
+            if (view.tag == key) {
+                if (decoded != null) view.setImageBitmap(decoded)
+                onResult?.invoke(decoded != null)
             }
         }
     }
@@ -94,7 +98,12 @@ object ImageCache {
                 sample *= 2
             }
 
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            // Alpha only matters for circular avatars and stickers/PNGs; everything else halves memory as RGB_565.
+            val needsAlpha = circular || path.endsWith(".webp", true) || path.endsWith(".png", true)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                if (!needsAlpha) inPreferredConfig = Bitmap.Config.RGB_565
+            }
             val raw = BitmapFactory.decodeFile(path, opts) ?: return null
             if (!circular) return raw
 

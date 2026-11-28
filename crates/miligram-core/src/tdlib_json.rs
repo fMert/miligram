@@ -250,10 +250,23 @@ pub fn build_create_channel(title: &str, description: &str) -> Value {
     })
 }
 
+/// Plain `formattedText` with no entities.
+pub fn plain_formatted_text(text: &str) -> Value {
+    json!({ "@type": "formattedText", "text": text, "entities": [] })
+}
+
+pub fn build_parse_markdown(text: &str) -> Value {
+    json!({ "@type": "parseMarkdown", "text": plain_formatted_text(text) })
+}
+
+pub fn build_process_push_notification(payload: &str) -> Value {
+    json!({ "@type": "processPushNotification", "payload": payload })
+}
+
 pub fn build_send_text_message(
     chat_id: i64,
     topic_id: Option<i32>,
-    text: &str,
+    text: Value,
     reply_to_message_id: Option<i64>,
 ) -> Value {
     let reply_to = reply_to_message_id.map(|id| {
@@ -272,26 +285,26 @@ pub fn build_send_text_message(
         "reply_to": reply_to,
         "input_message_content": {
             "@type": "inputMessageText",
-            "text": { "@type": "formattedText", "text": text, "entities": [] },
+            "text": text,
             "clear_draft": true,
         }
     })
 }
 
-pub fn build_edit_message_text(chat_id: i64, message_id: i64, text: &str) -> Value {
+pub fn build_edit_message_text(chat_id: i64, message_id: i64, text: Value) -> Value {
     json!({
         "@type": "editMessageText",
         "chat_id": chat_id,
         "message_id": message_id,
         "input_message_content": {
             "@type": "inputMessageText",
-            "text": { "@type": "formattedText", "text": text, "entities": [] },
+            "text": text,
             "clear_draft": false,
         }
     })
 }
 
-pub fn build_send_photo(chat_id: i64, topic_id: Option<i32>, file_path: &str, caption: &str) -> Value {
+pub fn build_send_photo(chat_id: i64, topic_id: Option<i32>, file_path: &str, caption: Value) -> Value {
     json!({
         "@type": "sendMessage",
         "chat_id": chat_id,
@@ -307,7 +320,7 @@ pub fn build_send_photo(chat_id: i64, topic_id: Option<i32>, file_path: &str, ca
                 "width": 0,
                 "height": 0,
             },
-            "caption": { "@type": "formattedText", "text": caption, "entities": [] },
+            "caption": caption,
             "show_caption_above_media": false,
             "has_spoiler": false,
         }
@@ -318,7 +331,7 @@ pub fn build_send_document(
     chat_id: i64,
     topic_id: Option<i32>,
     file_path: &str,
-    caption: &str,
+    caption: Value,
 ) -> Value {
     json!({
         "@type": "sendMessage",
@@ -332,7 +345,7 @@ pub fn build_send_document(
                 "thumbnail": Value::Null,
                 "disable_content_type_detection": false,
             },
-            "caption": { "@type": "formattedText", "text": caption, "entities": [] },
+            "caption": caption,
         }
     })
 }
@@ -1452,13 +1465,14 @@ fn parse_sender_label(sender_id: Option<&Value>, is_outgoing: bool) -> String {
     }
 }
 
+/// Returns `(order, is_pinned, is_archived, folder_ids)` where order/pinned belong to the Main
+/// list, or to the Archive list when `is_archived` (TDLib keeps the two mutually exclusive).
 pub fn extract_chat_positions(positions: Option<&Value>) -> (u64, bool, bool, Vec<i32>) {
-    let mut main_order = 0u64;
-    let mut main_pinned = false;
-    let mut is_archived = false;
+    let (mut main_order, mut main_pinned) = (0u64, false);
+    let (mut archive_order, mut archive_pinned) = (0u64, false);
     let mut folder_ids = Vec::new();
     let Some(arr) = positions.and_then(Value::as_array) else {
-        return (main_order, main_pinned, is_archived, folder_ids);
+        return (0, false, false, folder_ids);
     };
     for pos in arr {
         let Some(list) = pos.get("list") else {
@@ -1474,11 +1488,9 @@ pub fn extract_chat_positions(positions: Option<&Value>) -> (u64, bool, bool, Ve
                 main_order = order;
                 main_pinned = pinned;
             }
-            Some("chatListArchive") if order > 0 => {
-                is_archived = true;
-                if main_order == 0 {
-                    main_order = order;
-                }
+            Some("chatListArchive") => {
+                archive_order = order;
+                archive_pinned = pinned;
             }
             Some("chatListFolder") if order > 0 => {
                 if let Some(fid) = list.get("chat_folder_id").and_then(json_i32) {
@@ -1490,7 +1502,25 @@ pub fn extract_chat_positions(positions: Option<&Value>) -> (u64, bool, bool, Ve
             _ => {}
         }
     }
-    (main_order, main_pinned, is_archived, folder_ids)
+    if main_order == 0 && archive_order > 0 {
+        (archive_order, archive_pinned, true, folder_ids)
+    } else {
+        (main_order, main_pinned && main_order > 0, false, folder_ids)
+    }
+}
+
+/// `(use_default_mute_for, mute_for > 0)` from a `chatNotificationSettings` object.
+pub fn parse_chat_mute(settings: Option<&Value>) -> (bool, bool) {
+    let use_default = settings
+        .and_then(|n| n.get("use_default_mute_for"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let muted = settings
+        .and_then(|n| n.get("mute_for"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0;
+    (use_default, muted)
 }
 
 pub fn parse_draft_text(draft: Option<&Value>) -> Option<String> {
@@ -1564,12 +1594,9 @@ pub fn parse_chat(obj: &Value) -> Option<ChatSummary> {
         .get("last_read_outbox_message_id")
         .and_then(json_i64)
         .unwrap_or(0);
-    let is_muted = obj
-        .get("notification_settings")
-        .and_then(|n| n.get("mute_for"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        > 0;
+    // Scope default is resolved by `CoreState` (see `set_chat_mute`).
+    let (use_default_mute, own_muted) = parse_chat_mute(obj.get("notification_settings"));
+    let is_muted = !use_default_mute && own_muted;
     let (order, is_pinned, is_archived, folder_ids) =
         extract_chat_positions(obj.get("positions"));
     let (last_message_preview, last_message_timestamp) = obj

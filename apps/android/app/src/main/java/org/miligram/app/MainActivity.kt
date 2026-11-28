@@ -3,10 +3,15 @@ package org.miligram.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -35,10 +40,12 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -50,6 +57,7 @@ import org.miligram.app.push.MiligramPushService
 import uniffi.miligram_core.AuthState
 import uniffi.miligram_core.ChatDetails
 import uniffi.miligram_core.ChatFolderSummary
+import uniffi.miligram_core.ChatKind
 import uniffi.miligram_core.ChatSummary
 import uniffi.miligram_core.CoreEvent
 import uniffi.miligram_core.CoreEventListener
@@ -58,6 +66,7 @@ import uniffi.miligram_core.GroupMemberItem
 import uniffi.miligram_core.MediaKind
 import uniffi.miligram_core.MessageItem
 import uniffi.miligram_core.MessageReactionItem
+import uniffi.miligram_core.MiligramException
 import uniffi.miligram_core.UserPreferences
 import uniffi.miligram_core.UserProfile
 import java.io.File
@@ -97,6 +106,7 @@ class MainActivity : Activity(), CoreEventListener {
     private lateinit var apiIdInput: EditText
     private lateinit var apiHashInput: EditText
     private lateinit var useTestDcSwitch: Switch
+    private lateinit var advancedToggle: TextView
     private lateinit var connectButton: Button
     private lateinit var stepContainer: LinearLayout
     private lateinit var stepHintLabel: TextView
@@ -168,6 +178,8 @@ class MainActivity : Activity(), CoreEventListener {
     private var editingMessage: MessageItem? = null
     private var suppressTypingWatcher = false
     private var lastTypingSentMs = 0L
+    private var loadingOlder = false
+    private var historyExhausted = false
 
     private val resolvedFilePaths = HashMap<Int, String>()
     private val downloadingFileIds = HashSet<Int>()
@@ -175,6 +187,15 @@ class MainActivity : Activity(), CoreEventListener {
 
     private var drawerOpen = false
     private var notificationsConfigured = false
+
+    /** Bumped on every chat-list submit so stale off-main folder fetches are dropped. */
+    private var chatListGeneration = 0
+    private var loadingMoreChats = false
+    private var chatsExhausted = false
+    private val hideErrorsRunnable = Runnable { clearErrors() }
+
+    /** Saved chat/topic/composer state awaiting a hydrated chat cache (process death / recreation). */
+    private var pendingRestore: Bundle? = null
 
     private sealed class FolderTab {
         object All : FolderTab()
@@ -184,7 +205,10 @@ class MainActivity : Activity(), CoreEventListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Edge-to-edge on every API level; the root insets listener below is the single source of truth.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         MiligramSession.init(this)
+        pendingRestore = savedInstanceState?.takeIf { it.containsKey(STATE_CHAT_ID) || it.containsKey(STATE_FORUM_CHAT_ID) }
         userPrefs = MiligramSession.loadPreferences(this)
         palette = ThemePalette.resolve(this, userPrefs.amoledBlackTheme)
 
@@ -219,7 +243,74 @@ class MainActivity : Activity(), CoreEventListener {
 
         applyTheme()
         hydrateFromSession()
+        restorePendingState()
         requestNotificationPermissionIfNeeded()
+
+        MiligramSession.scope.launch {
+            // ponytail: upload_* copies are kept for TDLib's async upload; swept after 24h on app start.
+            val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+            cacheDir.listFiles { f -> f.name.startsWith("upload_") && f.lastModified() < cutoff }
+                ?.forEach { it.delete() }
+            if (MiligramSession.ensureConnected(applicationContext) != null) {
+                withContext(Dispatchers.Main) {
+                    hydrateFromSession()
+                    restorePendingState()
+                }
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Manifest configChanges keeps the programmatic UI across rotation/resize/dark-mode; re-theme for uiMode.
+        palette = ThemePalette.resolve(this, userPrefs.amoledBlackTheme)
+        applyTheme()
+        drawerOverlay.getChildAt(1)?.let { panel ->
+            panel.layoutParams.width = dp((newConfig.screenWidthDp * 0.80f).toInt()).coerceAtMost(dp(300))
+            panel.requestLayout()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        activeChatId?.let { outState.putLong(STATE_CHAT_ID, it) }
+        activeTopicId?.let { outState.putInt(STATE_TOPIC_ID, it) }
+        activeForumChat?.let { outState.putLong(STATE_FORUM_CHAT_ID, it.id) }
+        if (activeChatId != null) outState.putString(STATE_COMPOSER, composerInput.text.toString())
+    }
+
+    /** Reopen the chat/topic saved in [onSaveInstanceState] once it is in the chat cache. */
+    private fun restorePendingState(chats: List<ChatSummary>? = null) {
+        val state = pendingRestore ?: return
+        if (currentAuthState !is AuthState.Ready) return
+        val chatId = if (state.containsKey(STATE_FORUM_CHAT_ID)) state.getLong(STATE_FORUM_CHAT_ID) else state.getLong(STATE_CHAT_ID)
+        val chat = (if (chats != null) chats.firstOrNull { it.id == chatId } else findChatById(chatId)) ?: return
+        val composer = state.getString(STATE_COMPOSER)
+        openChat(chat) // clears pendingRestore; forum chats land on the topic list
+        if (!chat.isForum) {
+            composer?.let { setComposerText(it) }
+            return
+        }
+        if (!state.containsKey(STATE_TOPIC_ID)) return
+        val topicId = state.getInt(STATE_TOPIC_ID)
+        val client = MiligramSession.client ?: return
+        MiligramSession.scope.launch {
+            val topic = runCatching { client.getForumTopics(chat.id, 50u) }.getOrNull()
+                ?.firstOrNull { it.forumTopicId == topicId }
+            withContext(Dispatchers.Main) {
+                if (topic != null && activeForumChat?.id == chat.id && activeChatId == null) {
+                    openForumTopic(chat, topic)
+                    composer?.let { setComposerText(it) }
+                }
+            }
+        }
+    }
+
+    private fun setComposerText(text: String) {
+        suppressTypingWatcher = true
+        composerInput.setText(text)
+        composerInput.setSelection(text.length)
+        suppressTypingWatcher = false
     }
 
     override fun onStart() {
@@ -311,7 +402,7 @@ class MainActivity : Activity(), CoreEventListener {
             chatFolders = snap.folders
             updateDrawerHeader()
             rebuildFolderTabs()
-            if (!isGlobalSearchActive) refreshActiveFolderFromCache()
+            if (!isGlobalSearchActive) refreshActiveFolderFromCache(snap.chats)
             updateAuthUi(snap.authState)
             if (snap.authState is AuthState.Ready) {
                 ensureNotificationsConfigured()
@@ -400,8 +491,9 @@ class MainActivity : Activity(), CoreEventListener {
             }
             is CoreEvent.ChatListUpdated -> {
                 if (!isGlobalSearchActive) {
-                    refreshActiveFolderFromCache(fallback = event.chats)
+                    refreshActiveFolderFromCache(event.chats)
                 }
+                if (pendingRestore != null) restorePendingState(event.chats)
                 activeForumChat?.let { fc ->
                     findChatById(fc.id, event.chats)?.let { updated ->
                         activeForumChat = updated
@@ -420,26 +512,14 @@ class MainActivity : Activity(), CoreEventListener {
             is CoreEvent.MessagesUpdated -> {
                 if (event.chatId == activeChatId && !isMsgSearchActive) {
                     val tid = activeTopicId
-                    val list = if (tid != null) {
-                        MiligramSession.cachedTopicMessages(event.chatId, tid)
-                    } else {
-                        event.messages
-                    }
-                    msgAdapter.submit(list)
-                    scrollMessagesToBottom()
+                    submitMessages(if (tid != null) event.messages.filter { it.topicId == tid } else event.messages)
                 }
             }
             is CoreEvent.MessageReceived -> {
                 if (event.message.chatId == activeChatId && !isMsgSearchActive) {
                     val tid = activeTopicId
+                    // The list itself is refreshed by the MessagesUpdated the core emits right after.
                     if (tid == null || event.message.topicId == tid) {
-                        val list = if (tid != null) {
-                            MiligramSession.cachedTopicMessages(event.message.chatId, tid)
-                        } else {
-                            MiligramSession.cachedMessages(event.message.chatId)
-                        }
-                        msgAdapter.submit(list)
-                        scrollMessagesToBottom()
                         MiligramSession.client?.let { c ->
                             MiligramSession.scope.launch {
                                 runCatching { c.markMessagesRead(event.message.chatId, listOf(event.message.id)) }
@@ -483,7 +563,7 @@ class MainActivity : Activity(), CoreEventListener {
                     chatTitleLabel.text = if (event.state.equals("Ready", ignoreCase = true)) {
                         getString(R.string.app_name)
                     } else {
-                        "Miligram · ${event.state}"
+                        "${getString(R.string.app_name)} · ${event.state}"
                     }
                 }
             }
@@ -524,35 +604,55 @@ class MainActivity : Activity(), CoreEventListener {
         col.addView(loginErrorBanner, marginBottom(dp(12)))
 
         authStatusLabel = TextView(this).apply {
-            text = "Status: Disconnected"
+            text = getString(R.string.status_format, getString(R.string.auth_disconnected))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, 0, 0, dp(12))
         }
         col.addView(authStatusLabel)
 
+        // Build-time credentials: hide API ID/Hash behind "Advanced"; the Test DC switch is debug-only.
+        val hasBuildCreds = BuildConfig.MILIGRAM_API_ID > 0 && BuildConfig.MILIGRAM_API_HASH.isNotBlank()
+        advancedToggle = TextView(this).apply {
+            text = getString(R.string.advanced)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            minHeight = dp(48)
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = if (hasBuildCreds) View.VISIBLE else View.GONE
+            setOnClickListener {
+                apiIdInput.visibility = View.VISIBLE
+                apiHashInput.visibility = View.VISIBLE
+                if (BuildConfig.DEBUG) useTestDcSwitch.visibility = View.VISIBLE
+                visibility = View.GONE
+            }
+        }
+        col.addView(advancedToggle)
+
         apiIdInput = EditText(this).apply {
-            hint = "Telegram API ID (from my.telegram.org)"
+            hint = getString(R.string.hint_api_id)
+            if (hasBuildCreds) visibility = View.GONE
             inputType = InputType.TYPE_CLASS_NUMBER
             if (creds.apiId > 0) setText(creds.apiId.toString())
         }
         col.addView(apiIdInput, marginBottom(dp(10)))
 
         apiHashInput = EditText(this).apply {
-            hint = "Telegram API Hash"
+            hint = getString(R.string.hint_api_hash)
+            if (hasBuildCreds) visibility = View.GONE
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             if (creds.apiHash.isNotBlank()) setText(creds.apiHash)
         }
         col.addView(apiHashInput, marginBottom(dp(10)))
 
         useTestDcSwitch = Switch(this).apply {
-            text = "Use Telegram Test DC (use_test_dc)"
+            text = getString(R.string.use_test_dc)
             isChecked = creds.useTestDc
+            if (hasBuildCreds || !BuildConfig.DEBUG) visibility = View.GONE
             setPadding(0, dp(6), 0, dp(12))
         }
         col.addView(useTestDcSwitch)
 
         connectButton = Button(this).apply {
-            text = "Connect TDLib"
+            text = getString(R.string.connect_tdlib)
             setOnClickListener { onConnectClicked() }
         }
         col.addView(connectButton, marginBottom(dp(20)))
@@ -567,7 +667,7 @@ class MainActivity : Activity(), CoreEventListener {
         }
         stepInput = EditText(this)
         stepSubmitButton = Button(this).apply {
-            text = "Submit"
+            text = getString(R.string.submit)
             setOnClickListener { onAuthStepSubmitted() }
         }
         stepContainer.addView(stepHintLabel)
@@ -602,7 +702,7 @@ class MainActivity : Activity(), CoreEventListener {
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
 
-        drawerButton = compactButton("☰") { openDrawer() }
+        drawerButton = compactButton("☰", R.string.cd_menu) { openDrawer() }
         chatTopBar.addView(drawerButton, marginEnd(dp(8)))
 
         chatTitleLabel = TextView(this).apply {
@@ -621,7 +721,7 @@ class MainActivity : Activity(), CoreEventListener {
         }
         chatTopBar.addView(notifBadge, marginEnd(dp(6)))
 
-        globalSearchToggle = compactButton("🔍") { setGlobalSearchVisible(!isGlobalSearchActive) }
+        globalSearchToggle = compactButton("🔍", R.string.cd_search) { setGlobalSearchVisible(!isGlobalSearchActive) }
         chatTopBar.addView(globalSearchToggle)
 
         root.addView(chatTopBar)
@@ -633,7 +733,7 @@ class MainActivity : Activity(), CoreEventListener {
             visibility = View.GONE
         }
         globalSearchInput = EditText(this).apply {
-            hint = "Search chats or @username"
+            hint = getString(R.string.search_chats_hint)
             maxLines = 1
             inputType = InputType.TYPE_CLASS_TEXT
             addTextChangedListener(object : TextWatcher {
@@ -644,7 +744,7 @@ class MainActivity : Activity(), CoreEventListener {
                 }
             })
         }
-        globalSearchClose = compactButton("×") { setGlobalSearchVisible(false) }
+        globalSearchClose = compactButton("×", R.string.close) { setGlobalSearchVisible(false) }
         globalSearchBar.addView(globalSearchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         globalSearchBar.addView(globalSearchClose, marginStart(dp(6)))
         root.addView(globalSearchBar)
@@ -684,6 +784,12 @@ class MainActivity : Activity(), CoreEventListener {
             adapter = chatAdapter
             setHasFixedSize(true)
             itemAnimator = null
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    val lm = recyclerView.layoutManager as LinearLayoutManager
+                    if (dy > 0 && lm.findLastVisibleItemPosition() >= chatAdapter.itemCount - 10) loadMoreChats()
+                }
+            })
         }
         root.addView(chatRecycler, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         rebuildFolderTabs()
@@ -705,7 +811,7 @@ class MainActivity : Activity(), CoreEventListener {
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
 
-        topicsBackButton = compactButton("←") {
+        topicsBackButton = compactButton("←", R.string.cd_back) {
             activeForumChat = null
             showScreen(Screen.CHATS)
         }
@@ -730,7 +836,7 @@ class MainActivity : Activity(), CoreEventListener {
         titleCol.addView(topicsSubtitleLabel)
         topicsTopBar.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        topicsInfoButton = compactButton("ℹ") { activeForumChat?.let { showChatInfoDialog(it) } }
+        topicsInfoButton = compactButton("ℹ", R.string.chat_info) { activeForumChat?.let { showChatInfoDialog(it) } }
         topicsTopBar.addView(topicsInfoButton)
         root.addView(topicsTopBar)
 
@@ -772,7 +878,7 @@ class MainActivity : Activity(), CoreEventListener {
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
 
-        backButton = compactButton("←") { navigateBackFromMessages() }
+        backButton = compactButton("←", R.string.cd_back) { navigateBackFromMessages() }
         msgTopBar.addView(backButton, marginEnd(dp(8)))
 
         val titleCol = LinearLayout(this).apply {
@@ -794,10 +900,10 @@ class MainActivity : Activity(), CoreEventListener {
         titleCol.addView(msgChatSubtitle)
         msgTopBar.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        msgSearchToggle = compactButton("🔍") { setMessageSearchVisible(!isMsgSearchActive) }
+        msgSearchToggle = compactButton("🔍", R.string.cd_search) { setMessageSearchVisible(!isMsgSearchActive) }
         msgTopBar.addView(msgSearchToggle, marginEnd(dp(4)))
 
-        msgOverflowButton = compactButton("⋮") { showMessageOverflowMenu() }
+        msgOverflowButton = compactButton("⋮", R.string.cd_more) { showMessageOverflowMenu() }
         msgTopBar.addView(msgOverflowButton)
         root.addView(msgTopBar)
 
@@ -808,12 +914,12 @@ class MainActivity : Activity(), CoreEventListener {
             visibility = View.GONE
         }
         msgSearchInput = EditText(this).apply {
-            hint = "Search in chat"
+            hint = getString(R.string.search_in_chat_hint)
             maxLines = 1
             inputType = InputType.TYPE_CLASS_TEXT
         }
-        msgSearchRun = compactButton("Find") { runInChatSearch() }
-        msgSearchClose = compactButton("×") { setMessageSearchVisible(false) }
+        msgSearchRun = compactButton(getString(R.string.find)) { runInChatSearch() }
+        msgSearchClose = compactButton("×", R.string.close) { setMessageSearchVisible(false) }
         msgSearchBar.addView(msgSearchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         msgSearchBar.addView(msgSearchRun, marginStart(dp(6)))
         msgSearchBar.addView(msgSearchClose, marginStart(dp(4)))
@@ -841,6 +947,12 @@ class MainActivity : Activity(), CoreEventListener {
             layoutManager = LinearLayoutManager(this@MainActivity).apply { stackFromEnd = true }
             adapter = msgAdapter
             itemAnimator = null
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    val lm = recyclerView.layoutManager as LinearLayoutManager
+                    if (dy < 0 && lm.findFirstVisibleItemPosition() <= 5) loadOlderMessages()
+                }
+            })
         }
         root.addView(msgRecycler, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
@@ -855,7 +967,7 @@ class MainActivity : Activity(), CoreEventListener {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        composerContextCancel = compactButton("×") {
+        composerContextCancel = compactButton("×", R.string.cancel) {
             val wasEditing = editingMessage != null
             clearComposerContext(clearText = wasEditing)
         }
@@ -868,11 +980,11 @@ class MainActivity : Activity(), CoreEventListener {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        attachButton = compactButton("📎") { launchAttachmentPicker() }
+        attachButton = compactButton("📎", R.string.cd_attach) { launchAttachmentPicker() }
         composerBar.addView(attachButton, marginEnd(dp(6)))
 
         composerInput = EditText(this).apply {
-            hint = "Message"
+            hint = getString(R.string.message_hint)
             maxLines = 4
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             addTextChangedListener(object : TextWatcher {
@@ -887,7 +999,7 @@ class MainActivity : Activity(), CoreEventListener {
         }
         composerBar.addView(composerInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        sendButton = compactButton("Send") { onSendClicked() }
+        sendButton = compactButton(getString(R.string.send)) { onSendClicked() }
         composerBar.addView(sendButton, marginStart(dp(6)))
 
         root.addView(composerBar)
@@ -946,7 +1058,7 @@ class MainActivity : Activity(), CoreEventListener {
         )
 
         drawerNameLabel = TextView(this).apply {
-            text = "Account"
+            text = getString(R.string.account)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
@@ -980,12 +1092,12 @@ class MainActivity : Activity(), CoreEventListener {
             )
         }
 
-        addDrawerItem("👤  My Profile") { showMyProfileDialog() }
-        addDrawerItem("🔖  Saved Messages") { openSavedMessagesChat() }
-        addDrawerItem("👥  Contacts") { showContactsDialog() }
-        addDrawerItem("➕  New Group") { showNewGroupDialog() }
-        addDrawerItem("📢  New Channel") { showNewChannelDialog() }
-        addDrawerItem("⚙  Settings") { showSettingsDialog() }
+        addDrawerItem(getString(R.string.menu_my_profile)) { showMyProfileDialog() }
+        addDrawerItem(getString(R.string.menu_saved_messages)) { openSavedMessagesChat() }
+        addDrawerItem(getString(R.string.menu_contacts)) { showContactsDialog() }
+        addDrawerItem(getString(R.string.menu_new_group)) { showNewGroupDialog() }
+        addDrawerItem(getString(R.string.menu_new_channel)) { showNewChannelDialog() }
+        addDrawerItem(getString(R.string.menu_settings)) { showSettingsDialog() }
 
         val panelScroll = ScrollView(this).apply {
             isFillViewport = true
@@ -1019,13 +1131,13 @@ class MainActivity : Activity(), CoreEventListener {
 
     private fun updateDrawerHeader() {
         val me = currentMe
-        val displayName = me?.displayName?.takeIf { it.isNotBlank() } ?: "Miligram Account"
+        val displayName = me?.displayName?.takeIf { it.isNotBlank() } ?: getString(R.string.miligram_account)
         drawerNameLabel.text = displayName
         val subParts = buildList {
             me?.username?.takeIf { it.isNotBlank() }?.let { add("@${it.removePrefix("@")}") }
             me?.phoneNumber?.takeIf { it.isNotBlank() }?.let { add(it) }
         }
-        drawerSubLabel.text = subParts.joinToString(" · ").ifBlank { "Tap to view profile" }
+        drawerSubLabel.text = subParts.joinToString(" · ").ifBlank { getString(R.string.tap_to_view_profile) }
 
         drawerAvatarInitials.text = MiligramLogic.initials(displayName)
         drawerAvatarInitials.background = circleDrawable(MiligramLogic.avatarColor(me?.id ?: 1L))
@@ -1041,22 +1153,22 @@ class MainActivity : Activity(), CoreEventListener {
     private fun showMyProfileDialog() {
         val me = currentMe
         val body = if (me == null) {
-            "Profile not loaded yet."
+            getString(R.string.profile_not_loaded)
         } else {
             buildString {
-                appendLine("Name: ${me.displayName.ifBlank { "${me.firstName} ${me.lastName}".trim() }}")
-                if (me.username.isNotBlank()) appendLine("Username: @${me.username.removePrefix("@")}")
-                if (me.phoneNumber.isNotBlank()) appendLine("Phone: ${me.phoneNumber}")
-                if (me.bio.isNotBlank()) appendLine("Bio: ${me.bio}")
-                me.birthday?.takeIf { it.isNotBlank() }?.let { appendLine("Birthday: $it") }
-                if (me.statusText.isNotBlank()) appendLine("Status: ${me.statusText}")
-                append("User ID: ${me.id}")
+                appendLine(getString(R.string.profile_name, me.displayName.ifBlank { "${me.firstName} ${me.lastName}".trim() }))
+                if (me.username.isNotBlank()) appendLine(getString(R.string.profile_username, me.username.removePrefix("@")))
+                if (me.phoneNumber.isNotBlank()) appendLine(getString(R.string.profile_phone, me.phoneNumber))
+                if (me.bio.isNotBlank()) appendLine(getString(R.string.profile_bio, me.bio))
+                me.birthday?.takeIf { it.isNotBlank() }?.let { appendLine(getString(R.string.profile_birthday, it)) }
+                if (me.statusText.isNotBlank()) appendLine(getString(R.string.status_format, me.statusText))
+                append(getString(R.string.profile_user_id, me.id))
             }
         }
         AlertDialog.Builder(this)
-            .setTitle("My Profile")
+            .setTitle(R.string.my_profile)
             .setMessage(body)
-            .setPositiveButton("Close", null)
+            .setPositiveButton(R.string.close, null)
             .show()
     }
 
@@ -1080,9 +1192,9 @@ class MainActivity : Activity(), CoreEventListener {
                 res.onSuccess { contacts ->
                     if (contacts.isEmpty()) {
                         AlertDialog.Builder(this@MainActivity)
-                            .setTitle("Contacts")
-                            .setMessage("No contacts returned.")
-                            .setPositiveButton("Close", null)
+                            .setTitle(R.string.contacts)
+                            .setMessage(R.string.no_contacts)
+                            .setPositiveButton(R.string.close, null)
                             .show()
                         return@onSuccess
                     }
@@ -1091,7 +1203,7 @@ class MainActivity : Activity(), CoreEventListener {
                         setPadding(dp(12), dp(8), dp(12), dp(8))
                     }
                     val filterInput = EditText(this@MainActivity).apply {
-                        hint = "Filter contacts..."
+                        hint = getString(R.string.filter_contacts)
                         maxLines = 1
                     }
                     val filtered = contacts.toMutableList()
@@ -1110,9 +1222,9 @@ class MainActivity : Activity(), CoreEventListener {
                     container.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)))
 
                     val dialog = AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Contacts (${contacts.size})")
+                        .setTitle(getString(R.string.contacts_count, contacts.size))
                         .setView(container)
-                        .setNegativeButton("Close", null)
+                        .setNegativeButton(R.string.close, null)
                         .create()
 
                     filterInput.addTextChangedListener(object : TextWatcher {
@@ -1165,7 +1277,7 @@ class MainActivity : Activity(), CoreEventListener {
                     setPadding(dp(16), dp(10), dp(16), dp(4))
                 }
                 val titleInput = EditText(this@MainActivity).apply {
-                    hint = "Group title"
+                    hint = getString(R.string.group_title_hint)
                     maxLines = 1
                 }
                 col.addView(titleInput, marginBottom(dp(8)))
@@ -1175,18 +1287,18 @@ class MainActivity : Activity(), CoreEventListener {
                     adapter = ArrayAdapter(
                         this@MainActivity,
                         android.R.layout.simple_list_item_multiple_choice,
-                        contacts.map { it.displayName.ifBlank { "User #${it.id}" } },
+                        contacts.map { it.displayName.ifBlank { getString(R.string.user_fallback, it.id) } },
                     )
                 }
                 col.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(260)))
 
                 AlertDialog.Builder(this@MainActivity)
-                    .setTitle("New Group")
+                    .setTitle(R.string.new_group)
                     .setView(col)
-                    .setPositiveButton("Create") { _, _ ->
+                    .setPositiveButton(R.string.create) { _, _ ->
                         val title = titleInput.text.toString().trim()
                         if (title.isEmpty()) {
-                            showError("Group title cannot be empty.")
+                            showError(getString(R.string.group_title_empty))
                             return@setPositiveButton
                         }
                         val checked = listView.checkedItemPositions
@@ -1208,7 +1320,7 @@ class MainActivity : Activity(), CoreEventListener {
                             }
                         }
                     }
-                    .setNegativeButton("Cancel", null)
+                    .setNegativeButton(R.string.cancel, null)
                     .show()
             }
         }
@@ -1221,23 +1333,23 @@ class MainActivity : Activity(), CoreEventListener {
             setPadding(dp(16), dp(10), dp(16), dp(4))
         }
         val titleInput = EditText(this).apply {
-            hint = "Channel title"
+            hint = getString(R.string.channel_title_hint)
             maxLines = 1
         }
         val descInput = EditText(this).apply {
-            hint = "Description (optional)"
+            hint = getString(R.string.channel_desc_hint)
             maxLines = 3
         }
         col.addView(titleInput, marginBottom(dp(8)))
         col.addView(descInput)
 
         AlertDialog.Builder(this)
-            .setTitle("New Channel")
+            .setTitle(R.string.new_channel)
             .setView(col)
-            .setPositiveButton("Create") { _, _ ->
+            .setPositiveButton(R.string.create) { _, _ ->
                 val title = titleInput.text.toString().trim()
                 if (title.isEmpty()) {
-                    showError("Channel title cannot be empty.")
+                    showError(getString(R.string.channel_title_empty))
                     return@setPositiveButton
                 }
                 val desc = descInput.text.toString().trim()
@@ -1249,7 +1361,7 @@ class MainActivity : Activity(), CoreEventListener {
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
@@ -1269,19 +1381,19 @@ class MainActivity : Activity(), CoreEventListener {
             col.addView(sw, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
-        addPrefSwitch("Default delete for everyone", userPrefs.defaultDeleteForEveryone) { v ->
+        addPrefSwitch(getString(R.string.pref_delete_for_everyone), userPrefs.defaultDeleteForEveryone) { v ->
             updateUserPrefs(userPrefs.copy(defaultDeleteForEveryone = v))
         }
-        addPrefSwitch("Forward without sender (send copy)", userPrefs.forwardWithoutSender) { v ->
+        addPrefSwitch(getString(R.string.pref_forward_without_sender), userPrefs.forwardWithoutSender) { v ->
             updateUserPrefs(userPrefs.copy(forwardWithoutSender = v))
         }
-        addPrefSwitch("Show exact timestamps (HH:MM:SS)", userPrefs.showExactTimestamps) { v ->
+        addPrefSwitch(getString(R.string.pref_exact_timestamps), userPrefs.showExactTimestamps) { v ->
             updateUserPrefs(userPrefs.copy(showExactTimestamps = v))
             chatAdapter.notifyDataSetChanged()
             topicAdapter.notifyDataSetChanged()
             msgAdapter.notifyDataSetChanged()
         }
-        addPrefSwitch("AMOLED #000000 black theme", userPrefs.amoledBlackTheme) { v ->
+        addPrefSwitch(getString(R.string.pref_amoled), userPrefs.amoledBlackTheme) { v ->
             updateUserPrefs(userPrefs.copy(amoledBlackTheme = v))
             palette = ThemePalette.resolve(this, v)
             applyTheme()
@@ -1300,7 +1412,7 @@ class MainActivity : Activity(), CoreEventListener {
         col.addView(sortRow, marginBottom(dp(10)))
 
         val notifStatus = TextView(this).apply {
-            text = "Notifications: ${MiligramSession.notificationMode.shortLabel} — ${MiligramSession.notificationDetail}"
+            text = getString(R.string.notifications_status, MiligramSession.notificationMode.shortLabel, MiligramSession.notificationDetail)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(4), 0, dp(10))
         }
@@ -1308,23 +1420,23 @@ class MainActivity : Activity(), CoreEventListener {
 
         val scroll = ScrollView(this).apply { addView(col) }
         AlertDialog.Builder(this)
-            .setTitle("Settings")
+            .setTitle(R.string.settings)
             .setView(scroll)
-            .setPositiveButton("Done", null)
-            .setNeutralButton("Re-check Push") { _, _ ->
+            .setPositiveButton(R.string.done, null)
+            .setNeutralButton(R.string.recheck_push) { _, _ ->
                 notificationsConfigured = false
                 ensureNotificationsConfigured()
             }
-            .setNegativeButton("Log Out") { _, _ -> confirmLogOut() }
+            .setNegativeButton(R.string.log_out) { _, _ -> confirmLogOut() }
             .show()
     }
 
     private fun confirmLogOut() {
         val client = MiligramSession.client ?: return
         AlertDialog.Builder(this)
-            .setTitle("Log Out?")
-            .setMessage("Sign out of this Telegram session on this device?")
-            .setPositiveButton("Log Out") { _, _ ->
+            .setTitle(R.string.log_out_title)
+            .setMessage(R.string.log_out_message)
+            .setPositiveButton(R.string.log_out) { _, _ ->
                 MiligramSession.scope.launch {
                     val res = runCatching { client.logOut() }
                     withContext(Dispatchers.Main) {
@@ -1332,19 +1444,19 @@ class MainActivity : Activity(), CoreEventListener {
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
     private fun showNotificationStatusDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Notifications (${MiligramSession.notificationMode.shortLabel})")
+            .setTitle(getString(R.string.notifications_title, MiligramSession.notificationMode.shortLabel))
             .setMessage(MiligramSession.notificationDetail)
-            .setPositiveButton("Re-check") { _, _ ->
+            .setPositiveButton(R.string.recheck) { _, _ ->
                 notificationsConfigured = false
                 ensureNotificationsConfigured()
             }
-            .setNegativeButton("Close", null)
+            .setNegativeButton(R.string.close, null)
             .show()
     }
 
@@ -1369,9 +1481,9 @@ class MainActivity : Activity(), CoreEventListener {
         for (tab in tabs) {
             val selected = tab == activeFolder
             val label = when (tab) {
-                FolderTab.All -> "All"
-                FolderTab.Archive -> "Archive"
-                is FolderTab.Folder -> tab.title.ifBlank { "Folder #${tab.id}" }
+                FolderTab.All -> getString(R.string.folder_all)
+                FolderTab.Archive -> getString(R.string.folder_archive)
+                is FolderTab.Folder -> tab.title.ifBlank { getString(R.string.folder_fallback, tab.id) }
             }
             val pill = TextView(this).apply {
                 text = label
@@ -1388,6 +1500,7 @@ class MainActivity : Activity(), CoreEventListener {
 
     private fun selectFolderTab(tab: FolderTab) {
         activeFolder = tab
+        chatsExhausted = false
         if (isGlobalSearchActive) setGlobalSearchVisible(false)
         rebuildFolderTabs()
         refreshActiveFolderFromCache()
@@ -1411,18 +1524,59 @@ class MainActivity : Activity(), CoreEventListener {
         }
     }
 
-    private fun refreshActiveFolderFromCache(fallback: List<ChatSummary>? = null) {
-        val client = MiligramSession.client
-        val chats = if (client != null) {
-            when (val tab = activeFolder) {
-                FolderTab.All -> client.chatsForFolder(null, false)
-                FolderTab.Archive -> client.chatsForFolder(null, true)
-                is FolderTab.Folder -> client.chatsForFolder(tab.id, false)
-            }
-        } else {
-            fallback.orEmpty()
+    /**
+     * [mainList] is the core's sorted main (All) list when the caller already has it (ChatListUpdated,
+     * snapshot); otherwise the active tab is fetched off the main thread and stale results are dropped.
+     */
+    private fun refreshActiveFolderFromCache(mainList: List<ChatSummary>? = null) {
+        val gen = ++chatListGeneration
+        val tab = activeFolder
+        if (tab == FolderTab.All && mainList != null) {
+            chatAdapter.submit(mainList)
+            return
         }
-        chatAdapter.submit(chats)
+        val client = MiligramSession.client ?: return
+        MiligramSession.scope.launch {
+            val chats = runCatching {
+                when (tab) {
+                    FolderTab.All -> client.chatsForFolder(null, false)
+                    FolderTab.Archive -> client.chatsForFolder(null, true)
+                    is FolderTab.Folder -> client.chatsForFolder(tab.id, false)
+                }
+            }.getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (gen == chatListGeneration && activeFolder == tab) chatAdapter.submit(chats)
+            }
+        }
+    }
+
+    /** TDLib's loadChats pages: each call loads the next batch (404 "no more" is swallowed by the core). */
+    private fun loadMoreChats() {
+        if (loadingMoreChats || chatsExhausted || isGlobalSearchActive) return
+        val client = MiligramSession.client ?: return
+        val tab = activeFolder
+        val before = chatAdapter.itemCount
+        loadingMoreChats = true
+        MiligramSession.scope.launch {
+            val res = runCatching {
+                when (tab) {
+                    FolderTab.All -> client.loadChats(50u)
+                    FolderTab.Archive -> client.loadArchivedChats(50u)
+                    is FolderTab.Folder -> client.loadFolderChats(tab.id, 50u)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                loadingMoreChats = false
+                if (activeFolder != tab) return@withContext
+                res.onSuccess { chats ->
+                    if (chats.size <= before) chatsExhausted = true
+                    if (!isGlobalSearchActive) {
+                        chatListGeneration++
+                        chatAdapter.submit(chats)
+                    }
+                }.onFailure { err -> showError(MiligramLogic.formatError(err)) }
+            }
+        }
     }
 
     private fun setGlobalSearchVisible(visible: Boolean) {
@@ -1452,6 +1606,7 @@ class MainActivity : Activity(), CoreEventListener {
                 withContext(Dispatchers.Main) {
                     res.onSuccess { list ->
                         if (isGlobalSearchActive && globalSearchInput.text.toString().trim() == query) {
+                            chatListGeneration++
                             chatAdapter.submit(list)
                         }
                     }.onFailure { err -> showError(MiligramLogic.formatError(err)) }
@@ -1465,9 +1620,9 @@ class MainActivity : Activity(), CoreEventListener {
     private fun showChatActionsDialog(chat: ChatSummary) {
         val client = MiligramSession.client ?: return
         val items = arrayOf(
-            if (chat.isPinned) "Unpin chat" else "Pin chat",
-            if (chat.isMuted) "Unmute notifications" else "Mute notifications",
-            if (chat.isArchived) "Unarchive chat" else "Archive chat",
+            getString(if (chat.isPinned) R.string.unpin_chat else R.string.pin_chat),
+            getString(if (chat.isMuted) R.string.unmute_notifications else R.string.mute_notifications),
+            getString(if (chat.isArchived) R.string.unarchive_chat else R.string.archive_chat),
         )
         AlertDialog.Builder(this)
             .setTitle(chat.title)
@@ -1498,7 +1653,7 @@ class MainActivity : Activity(), CoreEventListener {
         val apiHash = apiHashInput.text.toString().trim()
         val useTestDc = useTestDcSwitch.isChecked
         connectButton.isEnabled = false
-        authStatusLabel.text = "Status: Connecting..."
+        authStatusLabel.text = getString(R.string.status_format, getString(R.string.auth_connecting))
 
         MiligramSession.scope.launch {
             val result = MiligramSession.connect(this@MainActivity, apiId, apiHash, useTestDc)
@@ -1517,7 +1672,7 @@ class MainActivity : Activity(), CoreEventListener {
                         showScreen(Screen.CHATS)
                     }
                 }.onFailure { err ->
-                    authStatusLabel.text = "Status: Error"
+                    authStatusLabel.text = getString(R.string.status_format, getString(R.string.auth_error))
                     showError(MiligramLogic.formatError(err))
                 }
             }
@@ -1555,6 +1710,7 @@ class MainActivity : Activity(), CoreEventListener {
             openForumTopics(chat)
             return
         }
+        pendingRestore = null
         val prevChatId = activeChatId
         if (prevChatId != null && prevChatId != chat.id) {
             saveActiveDraft()
@@ -1567,6 +1723,8 @@ class MainActivity : Activity(), CoreEventListener {
         activeTopic = null
         activeChatId = chat.id
         activeChat = chat
+        historyExhausted = false
+        msgAdapter.showSenderNames = chat.kind !is ChatKind.Private && chat.kind !is ChatKind.Secret
         updateMessageHeader(chat)
 
         // Restore draft without triggering sendTyping.
@@ -1604,6 +1762,7 @@ class MainActivity : Activity(), CoreEventListener {
     }
 
     private fun openForumTopics(chat: ChatSummary) {
+        pendingRestore = null
         activeChatId?.let { closeActiveChat(it, keepForum = true) }
         activeForumChat = chat
         activeTopicId = null
@@ -1639,6 +1798,8 @@ class MainActivity : Activity(), CoreEventListener {
         activeChat = chat
         activeTopicId = topic.forumTopicId
         activeTopic = topic
+        historyExhausted = false
+        msgAdapter.showSenderNames = chat.kind !is ChatKind.Private && chat.kind !is ChatKind.Secret
         updateMessageHeader(chat)
 
         suppressTypingWatcher = true
@@ -1670,6 +1831,49 @@ class MainActivity : Activity(), CoreEventListener {
                 }.onFailure { err -> showError(MiligramLogic.formatError(err)) }
             }
         }
+    }
+
+    private fun loadOlderMessages() {
+        val chatId = activeChatId ?: return
+        if (loadingOlder || historyExhausted || isMsgSearchActive) return
+        val client = MiligramSession.client ?: return
+        val topicId = activeTopicId
+        val oldestId = MiligramLogic.oldestServerMessageId(msgAdapter.items) ?: return
+        loadingOlder = true
+        MiligramSession.scope.launch {
+            val res = runCatching {
+                if (topicId != null) {
+                    client.getForumTopicHistory(chatId, topicId, oldestId, 40u)
+                } else {
+                    client.getChatHistory(chatId, oldestId, 50u)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                loadingOlder = false
+                if (activeChatId != chatId || activeTopicId != topicId || isMsgSearchActive) return@withContext
+                res.onSuccess { list ->
+                    val newOldest = MiligramLogic.oldestServerMessageId(list)
+                    if (newOldest == null || newOldest >= oldestId) historyExhausted = true
+                    submitMessages(list)
+                }.onFailure { err -> showError(MiligramLogic.formatError(err)) }
+            }
+        }
+    }
+
+    /** Submit a list, following the bottom only if already there; otherwise keep the top visible message in place. */
+    private fun submitMessages(list: List<MessageItem>) {
+        val lm = msgRecycler.layoutManager as LinearLayoutManager
+        val atBottom = lm.findLastVisibleItemPosition() >= msgAdapter.itemCount - 2
+        val anchorPos = lm.findFirstVisibleItemPosition()
+        val anchorId = msgAdapter.items.getOrNull(anchorPos)?.id
+        val anchorTop = lm.findViewByPosition(anchorPos)?.top ?: 0
+        msgAdapter.submit(list)
+        if (atBottom) {
+            scrollMessagesToBottom()
+            return
+        }
+        val newPos = list.indexOfFirst { it.id == anchorId }
+        if (newPos >= 0) lm.scrollToPositionWithOffset(newPos, anchorTop - msgRecycler.paddingTop)
     }
 
     private fun updateMessageHeader(chat: ChatSummary) {
@@ -1731,10 +1935,10 @@ class MainActivity : Activity(), CoreEventListener {
         val chat = activeChat ?: return
         val client = MiligramSession.client ?: return
         val popup = PopupMenu(this, msgOverflowButton)
-        popup.menu.add(0, 1, 0, "Chat info")
-        popup.menu.add(0, 2, 1, if (chat.isMuted) "Unmute" else "Mute")
-        popup.menu.add(0, 3, 2, if (chat.isPinned) "Unpin" else "Pin")
-        popup.menu.add(0, 4, 3, if (chat.isArchived) "Unarchive" else "Archive")
+        popup.menu.add(0, 1, 0, R.string.chat_info)
+        popup.menu.add(0, 2, 1, if (chat.isMuted) R.string.unmute else R.string.mute)
+        popup.menu.add(0, 3, 2, if (chat.isPinned) R.string.unpin else R.string.pin)
+        popup.menu.add(0, 4, 3, if (chat.isArchived) R.string.unarchive else R.string.archive)
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> showChatInfoDialog(chat)
@@ -1773,16 +1977,17 @@ class MainActivity : Activity(), CoreEventListener {
 
     private fun showBasicChatInfoDialog(chat: ChatSummary) {
         val info = buildString {
-            appendLine("Title: ${chat.title}")
-            appendLine("Type: ${MiligramLogic.chatKindLabel(chat.kind)}")
-            if (chat.statusSubtitle.isNotBlank()) appendLine("Status: ${chat.statusSubtitle}")
-            appendLine("Pinned: ${if (chat.isPinned) "Yes" else "No"} · Muted: ${if (chat.isMuted) "Yes" else "No"} · Archived: ${if (chat.isArchived) "Yes" else "No"}")
-            append("Chat ID: ${chat.id}")
+            fun yesNo(v: Boolean) = getString(if (v) R.string.yes else R.string.no)
+            appendLine(getString(R.string.info_title, chat.title))
+            appendLine(getString(R.string.info_type, MiligramLogic.chatKindLabel(chat.kind)))
+            if (chat.statusSubtitle.isNotBlank()) appendLine(getString(R.string.status_format, chat.statusSubtitle))
+            appendLine(getString(R.string.info_flags, yesNo(chat.isPinned), yesNo(chat.isMuted), yesNo(chat.isArchived)))
+            append(getString(R.string.info_chat_id, chat.id))
         }
         AlertDialog.Builder(this)
-            .setTitle("Chat Info")
+            .setTitle(R.string.chat_info_title)
             .setMessage(info)
-            .setPositiveButton("Close", null)
+            .setPositiveButton(R.string.close, null)
             .show()
     }
 
@@ -1820,7 +2025,7 @@ class MainActivity : Activity(), CoreEventListener {
         col.addView(headerTitle)
 
         val subtitleText = details.subtitle.ifBlank { MiligramLogic.chatSubtitle(chat) }
-        val kindSuffix = if (chat.isForum) "${MiligramLogic.chatKindLabel(chat.kind)} · Forum" else MiligramLogic.chatKindLabel(chat.kind)
+        val kindSuffix = if (chat.isForum) getString(R.string.kind_forum, MiligramLogic.chatKindLabel(chat.kind)) else MiligramLogic.chatKindLabel(chat.kind)
         val headerSub = TextView(this).apply {
             text = if (subtitleText.isNotBlank()) "$subtitleText · $kindSuffix" else kindSuffix
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1828,12 +2033,12 @@ class MainActivity : Activity(), CoreEventListener {
         }
         col.addView(headerSub, marginBottom(dp(12)))
 
-        addField("Bio", details.bio)
-        addField("Description", details.description)
-        details.birthday?.takeIf { it.isNotBlank() }?.let { addField("Birthday", it) }
-        details.username.takeIf { it.isNotBlank() }?.let { addField("Username", "@${it.removePrefix("@")}") }
-        addField("Phone", details.phoneNumber)
-        addField("Invite Link", details.inviteLink)
+        addField(getString(R.string.field_bio), details.bio)
+        addField(getString(R.string.field_description), details.description)
+        details.birthday?.takeIf { it.isNotBlank() }?.let { addField(getString(R.string.field_birthday), it) }
+        details.username.takeIf { it.isNotBlank() }?.let { addField(getString(R.string.field_username), "@${it.removePrefix("@")}") }
+        addField(getString(R.string.field_phone), details.phoneNumber)
+        addField(getString(R.string.field_invite_link), details.inviteLink)
 
         val mediaSummary = MiligramLogic.formatMediaCounts(details)
         if (mediaSummary.isNotBlank()) {
@@ -1851,7 +2056,7 @@ class MainActivity : Activity(), CoreEventListener {
         if (details.members.isNotEmpty()) {
             val totalCount = if (details.memberCount > 0u) details.memberCount else details.members.size.toUInt()
             val membersHeader = TextView(this).apply {
-                text = "Members ($totalCount)"
+                text = getString(R.string.members_count, totalCount.toString())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(palette.accent)
@@ -1875,9 +2080,9 @@ class MainActivity : Activity(), CoreEventListener {
 
         val scroll = ScrollView(this).apply { addView(col) }
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Chat Info")
+            .setTitle(R.string.chat_info_title)
             .setView(scroll)
-            .setPositiveButton("Close", null)
+            .setPositiveButton(R.string.close, null)
             .create()
         dialogHolder[0] = dialog
         dialog.show()
@@ -1885,7 +2090,7 @@ class MainActivity : Activity(), CoreEventListener {
 
     private fun buildMemberRow(member: GroupMemberItem, onTap: (GroupMemberItem) -> Unit): LinearLayout {
         val u = member.user
-        val displayName = u.displayName.ifBlank { "${u.firstName} ${u.lastName}".trim() }.ifBlank { "User #${u.id}" }
+        val displayName = u.displayName.ifBlank { "${u.firstName} ${u.lastName}".trim() }.ifBlank { getString(R.string.user_fallback, u.id) }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1979,6 +2184,7 @@ class MainActivity : Activity(), CoreEventListener {
         composerInput.text.clear()
         suppressTypingWatcher = false
         clearComposerContext(clearText = false)
+        if (editing == null) scrollMessagesToBottom()
 
         MiligramSession.scope.launch {
             val res = runCatching {
@@ -2011,18 +2217,18 @@ class MainActivity : Activity(), CoreEventListener {
         editingMessage = null
         replyingTo = msg
         val snippet = msg.text.ifBlank { msg.mediaFileName ?: msg.mediaKind.name.lowercase(Locale.ROOT) }
-        composerContextLabel.text = "Replying to ${msg.senderName}: ${snippet.take(50)}"
+        composerContextLabel.text = getString(R.string.replying_to, msg.senderName, snippet.take(50))
         composerContextBar.visibility = View.VISIBLE
-        sendButton.text = "Send"
+        sendButton.text = getString(R.string.send)
         composerInput.requestFocus()
     }
 
     private fun enterEditMode(msg: MessageItem) {
         replyingTo = null
         editingMessage = msg
-        composerContextLabel.text = "Editing message"
+        composerContextLabel.text = getString(R.string.editing_message)
         composerContextBar.visibility = View.VISIBLE
-        sendButton.text = "Save"
+        sendButton.text = getString(R.string.save)
         suppressTypingWatcher = true
         composerInput.setText(msg.text)
         composerInput.setSelection(msg.text.length)
@@ -2034,7 +2240,7 @@ class MainActivity : Activity(), CoreEventListener {
         replyingTo = null
         editingMessage = null
         composerContextBar.visibility = View.GONE
-        sendButton.text = "Send"
+        sendButton.text = getString(R.string.send)
         if (clearText) {
             suppressTypingWatcher = true
             composerInput.text.clear()
@@ -2062,6 +2268,7 @@ class MainActivity : Activity(), CoreEventListener {
             composerInput.text.clear()
             suppressTypingWatcher = false
         }
+        scrollMessagesToBottom()
 
         MiligramSession.scope.launch {
             val res = runCatching {
@@ -2071,7 +2278,7 @@ class MainActivity : Activity(), CoreEventListener {
                 val dest = File(cacheDir, "upload_${System.currentTimeMillis()}_$safeName")
                 contentResolver.openInputStream(uri)?.use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
-                } ?: error("Unable to read selected file.")
+                } ?: error(getString(R.string.unable_read_file))
                 val isImg = MiligramLogic.isImageMime(mime)
                 when {
                     topicId != null && isImg -> client.sendTopicPhoto(chatId, topicId, dest.absolutePath, caption)
@@ -2153,9 +2360,14 @@ class MainActivity : Activity(), CoreEventListener {
                 setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(intent, file.name))
+            // Plain ACTION_VIEW lets the system remember the default viewer; chooser only as fallback.
+            try {
+                startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                startActivity(Intent.createChooser(intent, file.name))
+            }
         }.onFailure { err ->
-            showError("Unable to open file: ${MiligramLogic.formatError(err)}")
+            showError(getString(R.string.unable_open_file, MiligramLogic.formatError(err)))
         }
     }
 
@@ -2163,39 +2375,53 @@ class MainActivity : Activity(), CoreEventListener {
         val chatId = activeChatId ?: return
         val client = MiligramSession.client ?: return
         val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (item.text.isNotBlank()) {
+            actions += getString(R.string.copy) to { copyToClipboard(item.text) }
+        }
         if (item.id > 0L) {
-            actions += "Reply" to { enterReplyMode(item) }
+            actions += getString(R.string.reply) to { enterReplyMode(item) }
             if (item.isOutgoing && item.mediaKind == MediaKind.NONE) {
-                actions += "Edit" to { enterEditMode(item) }
+                actions += getString(R.string.edit) to { enterEditMode(item) }
             }
-            actions += "Forward" to { showForwardDialog(item) }
-            actions += "React" to { showReactionPickerDialog(item) }
-            actions += "Pin" to {
+            actions += getString(R.string.forward) to { showForwardDialog(item) }
+            actions += getString(R.string.react) to { showReactionPickerDialog(item) }
+            actions += getString(R.string.pin) to {
                 MiligramSession.scope.launch {
                     val res = runCatching { client.pinMessage(chatId, item.id) }
                     withContext(Dispatchers.Main) {
-                        res.onFailure { err -> showError(MiligramLogic.formatError(err)) }
+                        res.onFailure { err ->
+                            val noRights = err is MiligramException.TdlibException && (err.code == 400 || err.code == 403)
+                            showError(if (noRights) getString(R.string.cannot_pin) else MiligramLogic.formatError(err))
+                        }
                     }
                 }
             }
             if (item.isOutgoing) {
-                actions += "Delete" to { confirmDeleteMessage(item) }
+                actions += getString(R.string.delete) to { confirmDeleteMessage(item) }
             }
         }
         if (actions.isEmpty()) return
 
         AlertDialog.Builder(this)
-            .setTitle(item.senderName.ifBlank { "Message" })
+            .setTitle(item.senderName.ifBlank { getString(R.string.message_title) })
             .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
                 actions[which].second()
             }
             .show()
     }
 
+    private fun copyToClipboard(text: String) {
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(null, text))
+        // API 33+ shows its own clipboard confirmation.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun showReactionPickerDialog(item: MessageItem) {
         val emojis = arrayOf("👍", "❤️", "😂", "🔥", "👏")
         AlertDialog.Builder(this)
-            .setTitle("React")
+            .setTitle(R.string.react)
             .setItems(emojis) { _, which ->
                 val emoji = emojis[which]
                 val alreadyChosen = item.reactions.any { it.emoji == emoji && it.isChosen }
@@ -2219,7 +2445,7 @@ class MainActivity : Activity(), CoreEventListener {
         val client = MiligramSession.client ?: return
         val targets = MiligramSession.cachedChats()
         if (targets.isEmpty()) {
-            showError("No chats loaded to forward to.")
+            showError(getString(R.string.no_forward_targets))
             return
         }
 
@@ -2228,7 +2454,7 @@ class MainActivity : Activity(), CoreEventListener {
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         val hideSenderCheck = CheckBox(this).apply {
-            text = "Forward without sender (send copy)"
+            text = getString(R.string.pref_forward_without_sender)
             isChecked = userPrefs.forwardWithoutSender
         }
         col.addView(hideSenderCheck, marginBottom(dp(6)))
@@ -2243,9 +2469,9 @@ class MainActivity : Activity(), CoreEventListener {
         col.addView(listView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300)))
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Forward to...")
+            .setTitle(R.string.forward_to)
             .setView(col)
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton(R.string.cancel, null)
             .create()
 
         listView.setOnItemClickListener { _, _, pos, _ ->
@@ -2269,14 +2495,14 @@ class MainActivity : Activity(), CoreEventListener {
         val chatId = activeChatId ?: return
         val client = MiligramSession.client ?: return
         val revokeCheck = CheckBox(this).apply {
-            text = "Delete for everyone"
+            text = getString(R.string.delete_for_everyone)
             isChecked = userPrefs.defaultDeleteForEveryone
             setPadding(dp(16), dp(8), dp(16), dp(4))
         }
         AlertDialog.Builder(this)
-            .setTitle("Delete message?")
+            .setTitle(R.string.delete_message_title)
             .setView(revokeCheck)
-            .setPositiveButton("Delete") { _, _ ->
+            .setPositiveButton(R.string.delete) { _, _ ->
                 val revoke = revokeCheck.isChecked
                 MiligramSession.scope.launch {
                     val res = runCatching { client.deleteMessages(chatId, listOf(item.id), revoke) }
@@ -2285,7 +2511,7 @@ class MainActivity : Activity(), CoreEventListener {
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
@@ -2299,29 +2525,29 @@ class MainActivity : Activity(), CoreEventListener {
     }
 
     private fun updateAuthUi(state: AuthState) {
-        authStatusLabel.text = "Status: ${authStateLabel(state)}"
+        authStatusLabel.text = getString(R.string.status_format, authStateLabel(state))
         when (state) {
             is AuthState.WaitPhoneNumber -> {
                 stepContainer.visibility = View.VISIBLE
-                stepHintLabel.text = "Enter phone number (international format, e.g. +1...)"
+                stepHintLabel.text = getString(R.string.enter_phone)
                 stepInput.hint = "+15550100"
                 stepInput.inputType = InputType.TYPE_CLASS_PHONE
-                stepSubmitButton.text = "Send Code"
+                stepSubmitButton.text = getString(R.string.send_code)
             }
             is AuthState.WaitCode -> {
                 stepContainer.visibility = View.VISIBLE
-                stepHintLabel.text = "Enter login code (${state.codeInfo.ifBlank { "check Telegram" }})"
+                stepHintLabel.text = getString(R.string.enter_code, state.codeInfo.ifBlank { getString(R.string.check_telegram) })
                 stepInput.hint = "12345"
                 stepInput.inputType = InputType.TYPE_CLASS_NUMBER
-                stepSubmitButton.text = "Verify Code"
+                stepSubmitButton.text = getString(R.string.verify_code)
             }
             is AuthState.WaitPassword -> {
                 stepContainer.visibility = View.VISIBLE
-                val hint = state.passwordHint.takeIf { it.isNotBlank() }?.let { " (hint: $it)" }.orEmpty()
-                stepHintLabel.text = "Enter 2FA password$hint"
-                stepInput.hint = "Password"
+                val hint = state.passwordHint.takeIf { it.isNotBlank() }?.let { getString(R.string.password_hint_suffix, it) }.orEmpty()
+                stepHintLabel.text = getString(R.string.enter_password, hint)
+                stepInput.hint = getString(R.string.password)
                 stepInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                stepSubmitButton.text = "Unlock"
+                stepSubmitButton.text = getString(R.string.unlock)
             }
             else -> {
                 stepContainer.visibility = View.GONE
@@ -2329,19 +2555,21 @@ class MainActivity : Activity(), CoreEventListener {
         }
     }
 
-    private fun authStateLabel(state: AuthState): String = when (state) {
-        is AuthState.Uninitialized -> "Disconnected"
-        is AuthState.WaitTdlibParameters -> "Configuring TDLib..."
-        is AuthState.WaitPhoneNumber -> "Waiting for phone number"
-        is AuthState.WaitOtherDeviceConfirmation -> "Waiting for QR confirmation"
-        is AuthState.WaitCode -> "Waiting for login code"
-        is AuthState.WaitPassword -> "Waiting for 2FA password"
-        is AuthState.WaitRegistration -> "Registration required (use official client)"
-        is AuthState.Ready -> "Connected"
-        is AuthState.LoggingOut -> "Logging out..."
-        is AuthState.Closing -> "Closing..."
-        is AuthState.Closed -> "Closed"
-    }
+    private fun authStateLabel(state: AuthState): String = getString(
+        when (state) {
+            is AuthState.Uninitialized -> R.string.auth_disconnected
+            is AuthState.WaitTdlibParameters -> R.string.auth_configuring
+            is AuthState.WaitPhoneNumber -> R.string.auth_wait_phone
+            is AuthState.WaitOtherDeviceConfirmation -> R.string.auth_wait_qr
+            is AuthState.WaitCode -> R.string.auth_wait_code
+            is AuthState.WaitPassword -> R.string.auth_wait_password
+            is AuthState.WaitRegistration -> R.string.auth_registration
+            is AuthState.Ready -> R.string.auth_connected
+            is AuthState.LoggingOut -> R.string.auth_logging_out
+            is AuthState.Closing -> R.string.auth_closing
+            is AuthState.Closed -> R.string.auth_closed
+        },
+    )
 
     private fun updateNotificationBadge() {
         notifBadge.text = MiligramSession.notificationMode.shortLabel
@@ -2349,14 +2577,22 @@ class MainActivity : Activity(), CoreEventListener {
         notifBadge.setTextColor(palette.badgeText)
     }
 
+    /** Show on the visible screen's banner only; auto-hides after 5s. */
     private fun showError(message: String) {
-        listOf(loginErrorBanner, chatErrorBanner, topicsErrorBanner, msgErrorBanner).forEach { banner ->
-            banner.text = "$message  (tap to dismiss)"
-            banner.visibility = View.VISIBLE
+        clearErrors()
+        val banner = when {
+            loginView.visibility == View.VISIBLE -> loginErrorBanner
+            topicsView.visibility == View.VISIBLE -> topicsErrorBanner
+            messageView.visibility == View.VISIBLE -> msgErrorBanner
+            else -> chatErrorBanner
         }
+        banner.text = getString(R.string.error_banner, message)
+        banner.visibility = View.VISIBLE
+        mainHandler.postDelayed(hideErrorsRunnable, 5_000L)
     }
 
     private fun clearErrors() {
+        mainHandler.removeCallbacks(hideErrorsRunnable)
         loginErrorBanner.visibility = View.GONE
         chatErrorBanner.visibility = View.GONE
         topicsErrorBanner.visibility = View.GONE
@@ -2392,6 +2628,7 @@ class MainActivity : Activity(), CoreEventListener {
         authStatusLabel.setTextColor(palette.accent)
         stepHintLabel.setTextColor(palette.textPrimary)
         useTestDcSwitch.setTextColor(palette.textPrimary)
+        advancedToggle.setTextColor(palette.accent)
 
         listOf(apiIdInput, apiHashInput, stepInput, composerInput, globalSearchInput, msgSearchInput).forEach { input ->
             input.setTextColor(palette.textPrimary)
@@ -2405,8 +2642,12 @@ class MainActivity : Activity(), CoreEventListener {
             banner.setTextColor(palette.errorText)
         }
 
-        listOf(connectButton, stepSubmitButton, sendButton, msgSearchRun).forEach { btn ->
+        listOf(connectButton, stepSubmitButton).forEach { btn ->
             btn.background = roundedRect(palette.accent, dp(8).toFloat())
+            btn.setTextColor(palette.accentText)
+        }
+        listOf(sendButton, msgSearchRun).forEach { btn ->
+            btn.background = compactBackground(palette.accent, dp(8))
             btn.setTextColor(palette.accentText)
         }
 
@@ -2423,7 +2664,7 @@ class MainActivity : Activity(), CoreEventListener {
             attachButton,
             composerContextCancel,
         ).forEach { btn ->
-            btn.background = roundedRect(palette.surfaceAlt, dp(6).toFloat())
+            btn.background = compactBackground(palette.surfaceAlt, dp(6))
             btn.setTextColor(palette.textPrimary)
         }
 
@@ -2449,18 +2690,23 @@ class MainActivity : Activity(), CoreEventListener {
         msgAdapter.notifyDataSetChanged()
     }
 
-    private fun compactButton(label: String, onClick: () -> Unit): Button =
+    /** 48dp touch target; [compactBackground] keeps the visible pill at ~34dp. */
+    private fun compactButton(label: String, descRes: Int = 0, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
+            if (descRes != 0) contentDescription = getString(descRes)
             isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = dp(34)
-            minimumHeight = dp(34)
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
+            minimumHeight = dp(48)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener { onClick() }
         }
+
+    private fun compactBackground(color: Int, radiusPx: Int) =
+        InsetDrawable(roundedRect(color, radiusPx.toFloat()), 0, dp(7), 0, dp(7))
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
@@ -2487,5 +2733,9 @@ class MainActivity : Activity(), CoreEventListener {
     companion object {
         private const val REQ_POST_NOTIFICATIONS = 100
         private const val REQ_PICK_ATTACHMENT = 101
+        private const val STATE_CHAT_ID = "active_chat_id"
+        private const val STATE_TOPIC_ID = "active_topic_id"
+        private const val STATE_FORUM_CHAT_ID = "forum_chat_id"
+        private const val STATE_COMPOSER = "composer_text"
     }
 }

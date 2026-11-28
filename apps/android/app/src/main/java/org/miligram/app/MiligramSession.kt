@@ -17,6 +17,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import uniffi.miligram_core.AuthState
 import uniffi.miligram_core.ChatDetails
 import uniffi.miligram_core.ChatKind
@@ -241,6 +243,10 @@ object MiligramLogic {
         }
     }
 
+    /** Oldest server-side (positive) message id; local pending messages have id <= 0. */
+    fun oldestServerMessageId(messages: List<MessageItem>): Long? =
+        messages.filter { it.id > 0 }.minOfOrNull { it.id }
+
     fun formatMediaCounts(details: ChatDetails): String = buildList {
         if (details.photoCount > 0u) add("${details.photoCount} photos")
         if (details.videoCount > 0u) add("${details.videoCount} videos")
@@ -281,7 +287,7 @@ object MiligramSession {
         private set
 
     @Volatile
-    var notificationDetail: String = "Initializing"
+    var notificationDetail: String = ""
         private set
 
     @Volatile
@@ -299,6 +305,12 @@ object MiligramSession {
     @Volatile
     private var appContext: Context? = null
 
+    /** Latest non-archived chat list, used to title/mute notifications. */
+    @Volatile
+    private var chatsById: Map<Long, ChatSummary> = emptyMap()
+
+    private val connectMutex = Mutex()
+
     private val coreListener = object : CoreEventListener {
         override fun onEvent(event: CoreEvent) {
             if (event is CoreEvent.AuthStateChanged) {
@@ -311,11 +323,21 @@ object MiligramSession {
                     }
                 }
             }
+            if (event is CoreEvent.ChatListUpdated) {
+                chatsById = event.chats.associateBy { it.id }
+            }
             if (event is CoreEvent.MessageReceived && !event.message.isOutgoing) {
-                appContext?.let { ctx ->
-                    if (uiListener == null) {
-                        postMessageNotification(ctx, event.message.senderName, event.message.text)
+                val msg = event.message
+                val chat = chatsById[msg.chatId]
+                val ctx = appContext
+                if (ctx != null && uiListener == null && chat?.isMuted != true) {
+                    val title = chat?.title ?: msg.senderName
+                    val body = if (msg.senderName.isNotBlank() && msg.senderName != title) {
+                        "${msg.senderName}: ${msg.text}"
+                    } else {
+                        msg.text
                     }
+                    postMessageNotification(ctx, msg.chatId, title, body)
                 }
             }
             mainHandler.post { uiListener?.onEvent(event) }
@@ -325,9 +347,12 @@ object MiligramSession {
     fun init(context: Context) {
         if (appContext == null) {
             appContext = context.applicationContext
+            if (notificationDetail.isEmpty()) notificationDetail = context.getString(R.string.notif_initializing)
             ensureNotificationChannels(context.applicationContext)
         }
     }
+
+    private fun str(id: Int, vararg args: Any): String = appContext?.getString(id, *args).orEmpty()
 
     fun attachUi(listener: CoreEventListener?, onStatusChanged: (() -> Unit)?) {
         uiListener = listener
@@ -400,8 +425,27 @@ object MiligramSession {
         mainHandler.post { statusListener?.invoke() }
     }
 
+    /**
+     * Cold-start entry for Activity, push and sync service: reuse the live client or reconnect with
+     * stored credentials (TDLib resumes the logged-in session from its DB dir). Null if no credentials.
+     */
+    suspend fun ensureConnected(context: Context): MiligramClient? = connectMutex.withLock {
+        client?.let { return@withLock it }
+        val creds = loadCredentials(context)
+        if (creds.apiId <= 0 || creds.apiHash.isBlank()) return@withLock null
+        connectLocked(context, creds.apiId, creds.apiHash, creds.useTestDc).getOrNull()
+        client
+    }
+
     /** Create & start the UniFFI [MiligramClient] off the main thread. */
     suspend fun connect(
+        context: Context,
+        apiId: Int,
+        apiHash: String,
+        useTestDc: Boolean,
+    ): Result<CoreSnapshot> = connectMutex.withLock { connectLocked(context, apiId, apiHash, useTestDc) }
+
+    private suspend fun connectLocked(
         context: Context,
         apiId: Int,
         apiHash: String,
@@ -449,7 +493,7 @@ object MiligramSession {
 
     fun onUnifiedPushEndpoint(endpoint: PushEndpointInfo) {
         pendingPushEndpoint = endpoint
-        updateNotificationMode(NotificationMode.UNIFIED_PUSH, "UnifiedPush endpoint ready")
+        updateNotificationMode(NotificationMode.UNIFIED_PUSH, str(R.string.notif_up_ready))
         flushPendingWebPush()
     }
 
@@ -459,7 +503,7 @@ object MiligramSession {
         if (lastAuthState !is AuthState.Ready) return
         if (endpoint.p256dh.isBlank() || endpoint.auth.isBlank()) {
             // shortcut: TDLib deviceTokenWebPush requires WebPush encryption keys (p256dh + auth); skip registration if distributor omitted them
-            updateNotificationMode(NotificationMode.UNIFIED_PUSH, "UnifiedPush (missing WebPush keys)")
+            updateNotificationMode(NotificationMode.UNIFIED_PUSH, str(R.string.notif_up_missing_keys))
             return
         }
         scope.launch {
@@ -470,7 +514,7 @@ object MiligramSession {
             }.onFailure { err ->
                 updateNotificationMode(
                     NotificationMode.UNIFIED_PUSH,
-                    "UnifiedPush reg error: ${MiligramLogic.formatError(err)}",
+                    str(R.string.notif_up_reg_error, MiligramLogic.formatError(err)),
                 )
             }
         }
@@ -502,7 +546,7 @@ object MiligramSession {
         nm.createNotificationChannel(syncChannel)
     }
 
-    fun postMessageNotification(context: Context, title: String, body: String) {
+    fun postMessageNotification(context: Context, chatId: Long, title: String, body: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -522,12 +566,12 @@ object MiligramSession {
         val notif = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title.ifBlank { context.getString(R.string.app_name) })
-            .setContentText(body.ifBlank { "New message" })
+            .setContentText(body.ifBlank { context.getString(R.string.new_message) })
             .setAutoCancel(true)
             .setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
-        NotificationManagerCompat.from(context).notify((System.currentTimeMillis() and 0x7FFF).toInt(), notif)
+        NotificationManagerCompat.from(context).notify(chatId.hashCode(), notif)
     }
 
     fun currentSnapshot(): CoreSnapshot? = client?.snapshot()

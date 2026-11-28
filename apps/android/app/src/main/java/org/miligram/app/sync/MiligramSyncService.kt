@@ -18,6 +18,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
 import org.miligram.app.MainActivity
 import org.miligram.app.MiligramSession
 import org.miligram.app.NotificationMode
@@ -52,6 +53,7 @@ class MiligramSyncService : Service() {
     override fun onCreate() {
         super.onCreate()
         MiligramSession.init(applicationContext)
+        MiligramSession.scope.launch { MiligramSession.ensureConnected(applicationContext) }
         registerRecoveryHooks()
     }
 
@@ -83,7 +85,7 @@ class MiligramSyncService : Service() {
         ServiceCompat.startForeground(this, FOREGROUND_NOTIFICATION_ID, notification, fgsType)
         MiligramSession.updateNotificationMode(
             NotificationMode.FOREGROUND_SYNC,
-            "Fallback dataSync active",
+            getString(R.string.notif_fgs_active),
         )
         MiligramSession.requestSyncRefresh()
         return START_STICKY
@@ -93,7 +95,7 @@ class MiligramSyncService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         MiligramSession.updateNotificationMode(
             NotificationMode.NONE,
-            "dataSync quota reached; reopen app or install UnifiedPush",
+            getString(R.string.notif_fgs_quota),
         )
         stopSelf(startId)
     }
@@ -154,7 +156,7 @@ class MiligramSyncService : Service() {
                 ) {
                     MiligramSession.updateNotificationMode(
                         NotificationMode.NONE,
-                        "Fallback sync deferred until app is foregrounded",
+                        context.getString(R.string.notif_fgs_deferred),
                     )
                 }
             }

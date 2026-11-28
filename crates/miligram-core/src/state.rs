@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! In-memory reactive UI projection, optimistic message queue, Forkgram sorting,
-//! user/file caches, local timestamp/date/size formatting, media sizing, and rich Markdown/entity rendering.
+//! user/file caches, local timestamp/date/size formatting, media sizing, and entity rendering.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,18 @@ pub struct CoreState {
     pub requested_files: HashSet<i32>,
     pub manual_downloads: HashSet<i32>,
     pub messages_by_chat: HashMap<i64, Vec<MessageItem>>,
+    /// Chats whose history was fetched (i.e. open in a UI); others keep only a capped tail.
+    pub history_chats: HashSet<i64>,
+    /// user_id -> chats holding messages still labelled "User #id". May be stale; check-before-write.
+    pending_sender: HashMap<i64, HashSet<i64>>,
+    /// file_id -> chats whose avatar or stored messages reference it. May be stale.
+    file_chats: HashMap<i32, HashSet<i64>>,
+    /// file_id -> users whose avatar references it. May be stale.
+    file_users: HashMap<i32, HashSet<i64>>,
+    /// Chats whose notification settings say `use_default_mute_for`.
+    pub default_mute_chats: HashSet<i64>,
+    /// Scope `mute_for > 0` flags: [private/secret, groups, channels].
+    pub scope_muted: [bool; 3],
     next_temp_id: i64,
 }
 
@@ -48,6 +60,12 @@ impl CoreState {
             requested_files: HashSet::new(),
             manual_downloads: HashSet::new(),
             messages_by_chat: HashMap::new(),
+            history_chats: HashSet::new(),
+            pending_sender: HashMap::new(),
+            file_chats: HashMap::new(),
+            file_users: HashMap::new(),
+            default_mute_chats: HashSet::new(),
+            scope_muted: [false; 3],
             next_temp_id: -1,
         }
     }
@@ -67,6 +85,7 @@ impl CoreState {
 
     pub fn upsert_chat(&mut self, mut chat: ChatSummary) -> Option<i32> {
         if let Some(fid) = chat.avatar_file_id {
+            self.file_chats.entry(fid).or_default().insert(chat.id);
             if let Some(path) = &chat.avatar_path {
                 self.files.insert(fid, path.clone());
             } else if let Some(cached) = self.files.get(&fid) {
@@ -86,6 +105,9 @@ impl CoreState {
         } else {
             None
         };
+        if self.default_mute_chats.contains(&chat.id) {
+            chat.is_muted = self.scope_muted[scope_index(&chat.kind)];
+        }
         if let Some(prev) = self.chats.get(&chat.id) {
             if chat.typing_status.is_none() {
                 chat.typing_status = prev.typing_status.clone();
@@ -95,6 +117,8 @@ impl CoreState {
         need_avatar
     }
 
+    /// Main and Archive are mutually exclusive in TDLib, so `order`/`is_pinned` hold the position
+    /// in whichever of the two lists `is_archived` names; order 0 means "not in that list".
     pub fn update_chat_position(
         &mut self,
         chat_id: i64,
@@ -105,17 +129,13 @@ impl CoreState {
     ) {
         if let Some(chat) = self.chats.get_mut(&chat_id) {
             match list_type {
-                "chatListMain" => {
-                    chat.order = order;
-                    chat.is_pinned = is_pinned;
-                    if order > 0 {
-                        chat.is_archived = false;
-                    }
-                }
-                "chatListArchive" => {
-                    chat.is_archived = order > 0;
-                    if order > 0 {
+                "chatListMain" | "chatListArchive" => {
+                    let archive = list_type == "chatListArchive";
+                    // A removal from the list the chat is not currently in is stale; ignore it.
+                    if order > 0 || chat.is_archived == archive {
+                        chat.is_archived = archive && order > 0;
                         chat.order = order;
+                        chat.is_pinned = is_pinned && order > 0;
                     }
                 }
                 "chatListFolder" => {
@@ -164,10 +184,36 @@ impl CoreState {
         false
     }
 
-    pub fn update_chat_muted(&mut self, chat_id: i64, is_muted: bool) {
-        if let Some(chat) = self.chats.get_mut(&chat_id) {
-            chat.is_muted = is_muted;
+    /// Store a chat's raw notification flags and recompute its effective mute state.
+    pub fn set_chat_mute(&mut self, chat_id: i64, use_default: bool, own_muted: bool) {
+        if use_default {
+            self.default_mute_chats.insert(chat_id);
+        } else {
+            self.default_mute_chats.remove(&chat_id);
         }
+        if let Some(chat) = self.chats.get_mut(&chat_id) {
+            chat.is_muted = if use_default {
+                self.scope_muted[scope_index(&chat.kind)]
+            } else {
+                own_muted
+            };
+        }
+    }
+
+    /// Apply `updateScopeNotificationSettings`; returns true when any chat's mute state changed.
+    pub fn set_scope_mute(&mut self, scope: usize, muted: bool) -> bool {
+        self.scope_muted[scope] = muted;
+        let mut changed = false;
+        for chat in self.chats.values_mut() {
+            if self.default_mute_chats.contains(&chat.id)
+                && scope_index(&chat.kind) == scope
+                && chat.is_muted != muted
+            {
+                chat.is_muted = muted;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn update_chat_draft(&mut self, chat_id: i64, draft_text: Option<String>) {
@@ -208,6 +254,7 @@ impl CoreState {
             }
         }
         if let Some(fid) = user.avatar_file_id {
+            self.file_users.entry(fid).or_default().insert(user.id);
             if let Some(path) = &user.avatar_path {
                 self.files.insert(fid, path.clone());
             } else if let Some(cached) = self.files.get(&fid) {
@@ -243,7 +290,8 @@ impl CoreState {
 
         let placeholder = format!("User #{uid}");
         let mut affected = Vec::new();
-        for (&chat_id, msgs) in &mut self.messages_by_chat {
+        for chat_id in self.pending_sender.remove(&uid).unwrap_or_default() {
+            let Some(msgs) = self.messages_by_chat.get_mut(&chat_id) else { continue };
             let mut changed = false;
             for msg in msgs.iter_mut() {
                 if msg.sender_name == placeholder {
@@ -279,14 +327,8 @@ impl CoreState {
         self.files.insert(file_id, local_path.clone());
         self.manual_downloads.remove(&file_id);
         let mut chats_changed = false;
-        for chat in self.chats.values_mut() {
-            if chat.avatar_file_id == Some(file_id) && chat.avatar_path.as_deref() != Some(&local_path) {
-                chat.avatar_path = Some(local_path.clone());
-                chats_changed = true;
-            }
-        }
-        for u in self.users.values_mut() {
-            if u.avatar_file_id == Some(file_id) {
+        for uid in self.file_users.get(&file_id).into_iter().flatten() {
+            if let Some(u) = self.users.get_mut(uid).filter(|u| u.avatar_file_id == Some(file_id)) {
                 u.avatar_path = Some(local_path.clone());
             }
         }
@@ -298,7 +340,14 @@ impl CoreState {
             }
         }
         let mut affected = Vec::new();
-        for (&chat_id, msgs) in &mut self.messages_by_chat {
+        for &chat_id in self.file_chats.get(&file_id).into_iter().flatten() {
+            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                if chat.avatar_file_id == Some(file_id) && chat.avatar_path.as_deref() != Some(&local_path) {
+                    chat.avatar_path = Some(local_path.clone());
+                    chats_changed = true;
+                }
+            }
+            let Some(msgs) = self.messages_by_chat.get_mut(&chat_id) else { continue };
             let mut changed = false;
             for m in msgs.iter_mut() {
                 if m.media_file_id == Some(file_id) && m.media_path.as_deref() != Some(&local_path) {
@@ -329,8 +378,11 @@ impl CoreState {
             if let Ok(uid) = raw_id.parse::<i64>() {
                 if let Some(user) = self.users.get(&uid) {
                     msg.sender_name = user.display_name.clone();
-                } else if self.requested_users.insert(uid) {
-                    missing_uid = Some(uid);
+                } else {
+                    self.pending_sender.entry(uid).or_default().insert(msg.chat_id);
+                    if self.requested_users.insert(uid) {
+                        missing_uid = Some(uid);
+                    }
                 }
             }
         } else if let Some(raw_id) = msg.sender_name.strip_prefix("Chat #") {
@@ -363,6 +415,9 @@ impl CoreState {
             }
         }
 
+        for fid in [msg.download_file_id, msg.media_file_id].into_iter().flatten() {
+            self.file_chats.entry(fid).or_default().insert(msg.chat_id);
+        }
         if let Some(dl_fid) = msg.download_file_id {
             if let Some(path) = &msg.download_path {
                 self.files.insert(dl_fid, path.clone());
@@ -391,6 +446,7 @@ impl CoreState {
         (missing_uid, auto_dl_fid)
     }
 
+    // ponytail: full filter+sort+clone per (100ms-coalesced) emission; send deltas if lists grow large.
     pub fn sorted_chats(&self) -> Vec<ChatSummary> {
         self.chats_for_folder(None, false)
     }
@@ -401,11 +457,11 @@ impl CoreState {
             .values()
             .filter(|c| {
                 if archived {
-                    c.is_archived
+                    c.is_archived && c.order > 0
                 } else if let Some(fid) = folder_id {
                     c.folder_ids.contains(&fid)
                 } else {
-                    !c.is_archived
+                    !c.is_archived && c.order > 0
                 }
             })
             .cloned()
@@ -526,7 +582,18 @@ impl CoreState {
             entry.push(message.clone());
         }
         sort_messages(entry);
+        if !self.history_chats.contains(&message.chat_id) {
+            trim_to_newest(entry, MESSAGE_TAIL_CAP);
+        }
         (entry.clone(), missing_uid, auto_dl)
+    }
+
+    /// Drop a closed chat's scrolled-in history, keeping the newest tail for previews.
+    pub fn trim_chat_messages(&mut self, chat_id: i64) {
+        self.history_chats.remove(&chat_id);
+        if let Some(entry) = self.messages_by_chat.get_mut(&chat_id) {
+            trim_to_newest(entry, MESSAGE_TAIL_CAP);
+        }
     }
 
     pub fn merge_messages(
@@ -550,6 +617,7 @@ impl CoreState {
             }
             resolved.push(msg);
         }
+        self.history_chats.insert(chat_id);
         let entry = self.messages_by_chat.entry(chat_id).or_default();
         for msg in resolved {
             if let Some(existing) = entry.iter_mut().find(|m| m.id == msg.id) {
@@ -631,6 +699,15 @@ impl CoreState {
     }
 }
 
+/// Index into `CoreState::scope_muted` for TDLib's notification scope of this chat kind.
+pub fn scope_index(kind: &ChatKind) -> usize {
+    match kind {
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => 0,
+        ChatKind::BasicGroup { .. } | ChatKind::Supergroup { .. } => 1,
+        ChatKind::Channel { .. } => 2,
+    }
+}
+
 fn reply_snippet(msg: &MessageItem) -> String {
     if !msg.text.is_empty() {
         return single_line_preview(&msg.text);
@@ -676,6 +753,20 @@ fn compare_chats(a: &ChatSummary, b: &ChatSummary, mode: ChatSortMode) -> Orderi
             .then_with(|| b.order.cmp(&a.order))
             .then_with(|| b.last_message_timestamp.cmp(&a.last_message_timestamp)),
     }
+}
+
+// ponytail: closed/never-opened chats keep only the newest 50 messages (plus optimistic ones);
+// UIs refetch history on open. Raise or make it per-chat if previews need more.
+const MESSAGE_TAIL_CAP: usize = 50;
+
+/// `messages` is sorted oldest-first; keeps the newest `cap` plus unsent optimistic messages.
+fn trim_to_newest(messages: &mut Vec<MessageItem>, cap: usize) {
+    let cut = messages.len().saturating_sub(cap);
+    let mut idx = 0;
+    messages.retain(|m| {
+        idx += 1;
+        idx > cut || m.id < 0 || m.local_id.is_some()
+    });
 }
 
 fn sort_messages(messages: &mut [MessageItem]) {
@@ -829,191 +920,17 @@ pub fn extract_urls(text: String) -> Vec<String> {
         .collect()
 }
 
-/// Render both TDLib `formattedText` entities AND pasted Markdown (`**bold**`, `*italic*`,
-/// `` `code` ``, `~~strike~~`, `# / ## / ### headings`, `---` rules, `[label](url)`, and bare
-/// `https://...` URLs) into clean stripped text + UTF-8 byte-range spans.
+/// Render TDLib `formattedText` entities as-is (received text is never rewritten) plus
+/// auto-linked bare `https://...` URLs into UTF-8 byte-range spans.
 #[uniffi::export]
 pub fn render_rich_text(text: String, tdlib_entities: Vec<FormattedSpan>) -> RenderedText {
-    let has_non_url_entity = tdlib_entities
-        .iter()
-        .any(|e| e.kind != TextSpanKind::Link);
-
-    let (plain, mut spans) = if has_non_url_entity {
-        (text, tdlib_entities)
-    } else {
-        parse_markdown(&text)
-    };
-
+    let mut spans = tdlib_entities;
     // Auto-link any bare http(s):// URLs not already covered by a Link span.
-    append_bare_url_spans(&plain, &mut spans);
+    append_bare_url_spans(&text, &mut spans);
     spans.sort_by_key(|s| (s.start, s.end));
     RenderedText {
-        plain_text: plain,
+        plain_text: text,
         spans,
-    }
-}
-
-fn parse_markdown(input: &str) -> (String, Vec<FormattedSpan>) {
-    let mut out = String::with_capacity(input.len());
-    let mut spans = Vec::new();
-    let lines: Vec<&str> = input.split('\n').collect();
-
-    for (line_idx, raw_line) in lines.iter().enumerate() {
-        if line_idx > 0 {
-            out.push('\n');
-        }
-        let trimmed = raw_line.trim();
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            let start = out.len() as u32;
-            out.push_str("────────────────────────");
-            spans.push(FormattedSpan {
-                start,
-                end: out.len() as u32,
-                kind: TextSpanKind::Code,
-                url: None,
-            });
-            continue;
-        }
-        if let Some(heading_body) = strip_heading_prefix(trimmed) {
-            let start = out.len() as u32;
-            parse_inline_markdown(heading_body, &mut out, &mut spans);
-            let end = out.len() as u32;
-            if start < end {
-                spans.push(FormattedSpan {
-                    start,
-                    end,
-                    kind: TextSpanKind::Heading,
-                    url: None,
-                });
-            }
-            continue;
-        }
-        parse_inline_markdown(raw_line, &mut out, &mut spans);
-    }
-
-    (out, spans)
-}
-
-fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) {
-        let rest = &trimmed[hashes..];
-        if let Some(after_space) = rest.strip_prefix(' ') {
-            if !after_space.trim().is_empty() {
-                return Some(after_space.trim());
-            }
-        }
-    }
-    None
-}
-
-fn parse_inline_markdown(line: &str, out: &mut String, spans: &mut Vec<FormattedSpan>) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Inline code `...`
-        if bytes[i] == b'`' {
-            if let Some(rel_end) = line[i + 1..].find('`') {
-                let content = &line[i + 1..i + 1 + rel_end];
-                if !content.is_empty() {
-                    let start = out.len() as u32;
-                    out.push_str(content);
-                    spans.push(FormattedSpan {
-                        start,
-                        end: out.len() as u32,
-                        kind: TextSpanKind::Code,
-                        url: None,
-                    });
-                    i = i + 2 + rel_end;
-                    continue;
-                }
-            }
-        }
-        // Bold **...**
-        if line[i..].starts_with("**") {
-            if let Some(rel_end) = line[i + 2..].find("**") {
-                let content = &line[i + 2..i + 2 + rel_end];
-                if !content.is_empty() {
-                    let start = out.len() as u32;
-                    out.push_str(content);
-                    spans.push(FormattedSpan {
-                        start,
-                        end: out.len() as u32,
-                        kind: TextSpanKind::Bold,
-                        url: None,
-                    });
-                    i = i + 4 + rel_end;
-                    continue;
-                }
-            }
-        }
-        // Strikethrough ~~...~~
-        if line[i..].starts_with("~~") {
-            if let Some(rel_end) = line[i + 2..].find("~~") {
-                let content = &line[i + 2..i + 2 + rel_end];
-                if !content.is_empty() {
-                    let start = out.len() as u32;
-                    out.push_str(content);
-                    spans.push(FormattedSpan {
-                        start,
-                        end: out.len() as u32,
-                        kind: TextSpanKind::Strikethrough,
-                        url: None,
-                    });
-                    i = i + 4 + rel_end;
-                    continue;
-                }
-            }
-        }
-        // Markdown link [label](https://...)
-        if bytes[i] == b'[' {
-            if let Some(close_bracket) = line[i + 1..].find("](") {
-                let label = &line[i + 1..i + 1 + close_bracket];
-                let url_start = i + 3 + close_bracket;
-                if let Some(close_paren) = line[url_start..].find(')') {
-                    let url = &line[url_start..url_start + close_paren];
-                    if !label.is_empty()
-                        && (url.starts_with("https://") || url.starts_with("http://"))
-                    {
-                        let start = out.len() as u32;
-                        out.push_str(label);
-                        spans.push(FormattedSpan {
-                            start,
-                            end: out.len() as u32,
-                            kind: TextSpanKind::Link,
-                            url: Some(url.to_string()),
-                        });
-                        i = url_start + close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        // Italic *...* (not followed by space or another *)
-        if bytes[i] == b'*' && !line[i..].starts_with("**") {
-            if let Some(rel_end) = line[i + 1..].find('*') {
-                let content = &line[i + 1..i + 1 + rel_end];
-                if !content.is_empty()
-                    && !content.starts_with(' ')
-                    && !content.ends_with(' ')
-                {
-                    let start = out.len() as u32;
-                    out.push_str(content);
-                    spans.push(FormattedSpan {
-                        start,
-                        end: out.len() as u32,
-                        kind: TextSpanKind::Italic,
-                        url: None,
-                    });
-                    i = i + 2 + rel_end;
-                    continue;
-                }
-            }
-        }
-
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
 }
 

@@ -832,6 +832,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_miligram_core_checksum_method_miligramclient_preferences(
     ): Int
+    external fun uniffi_miligram_core_checksum_method_miligramclient_process_push_notification(
+    ): Int
     external fun uniffi_miligram_core_checksum_method_miligramclient_register_event_listener(
     ): Int
     external fun uniffi_miligram_core_checksum_method_miligramclient_register_web_push(
@@ -968,6 +970,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_miligram_core_fn_method_miligramclient_preferences(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_miligram_core_fn_method_miligramclient_process_push_notification(`ptr`: Long,`payload`: RustBuffer.ByValue,
+    ): Long
     external fun uniffi_miligram_core_fn_method_miligramclient_register_event_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_miligram_core_fn_method_miligramclient_register_web_push(`ptr`: Long,`endpoint`: RustBuffer.ByValue,`p256dhBase64url`: RustBuffer.ByValue,`authBase64url`: RustBuffer.ByValue,
@@ -1183,7 +1187,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_miligram_core_checksum_func_format_timestamp() and 0xFFFF) != 52810) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_miligram_core_checksum_func_render_rich_text() and 0xFFFF) != 13704) {
+    if ((lib.uniffi_miligram_core_checksum_func_render_rich_text() and 0xFFFF) != 60730) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_miligram_core_checksum_method_miligramclient_chats_for_folder() and 0xFFFF) != 56998) {
@@ -1262,6 +1266,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_miligram_core_checksum_method_miligramclient_preferences() and 0xFFFF) != 62012) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_miligram_core_checksum_method_miligramclient_process_push_notification() and 0xFFFF) != 8456) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_miligram_core_checksum_method_miligramclient_register_event_listener() and 0xFFFF) != 50494) {
@@ -1905,6 +1912,11 @@ public interface MiligramClientInterface {
     suspend fun `pinMessage`(`chatId`: kotlin.Long, `messageId`: kotlin.Long)
     
     fun `preferences`(): UserPreferences
+    
+    /**
+     * Hand a raw push payload (e.g. FCM data JSON) to TDLib's `processPushNotification`.
+     */
+    suspend fun `processPushNotification`(`payload`: kotlin.String)
     
     fun `registerEventListener`(`listener`: CoreEventListener)
     
@@ -2642,6 +2654,32 @@ open class MiligramClient: Disposable, AutoCloseable, MiligramClientInterface
     )
     }
     
+
+    
+    /**
+     * Hand a raw push payload (e.g. FCM data JSON) to TDLib's `processPushNotification`.
+     */
+    @Throws(MiligramException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `processPushNotification`(`payload`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_miligram_core_fn_method_miligramclient_process_push_notification(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`payload`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_miligram_core_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_miligram_core_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_miligram_core_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MiligramException.ErrorHandler,
+    )
+    }
 
     override fun `registerEventListener`(`listener`: CoreEventListener)
         = 
@@ -6101,9 +6139,8 @@ public object FfiConverterSequenceTypeUserProfile: FfiConverterRustBuffer<List<U
     
 
         /**
-         * Render both TDLib `formattedText` entities AND pasted Markdown (`**bold**`, `*italic*`,
-         * `` `code` ``, `~~strike~~`, `# / ## / ### headings`, `---` rules, `[label](url)`, and bare
-         * `https://...` URLs) into clean stripped text + UTF-8 byte-range spans.
+         * Render TDLib `formattedText` entities as-is (received text is never rewritten) plus
+         * auto-linked bare `https://...` URLs into UTF-8 byte-range spans.
          */ fun `renderRichText`(`text`: kotlin.String, `tdlibEntities`: List<FormattedSpan>): RenderedText {
             return FfiConverterTypeRenderedText.lift(
     uniffiRustCall() { _status ->

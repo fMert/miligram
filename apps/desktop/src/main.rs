@@ -6,14 +6,15 @@ mod theme;
 mod ui;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyDownEvent, ListAlignment, ListState, ScrollDelta,
-    ScrollEvent, ScrollHandle, Task, Window, WindowBounds, WindowOptions, div, point, prelude::*,
-    px, size,
+    App, Bounds, ClipboardItem, Context, FocusHandle, HighlightStyle, Hsla, KeyDownEvent,
+    ListAlignment, ListState, ScrollDelta, ScrollEvent, ScrollHandle, StyledText, Task,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use miligram_core::{
@@ -402,6 +403,10 @@ pub(crate) struct DesktopApp {
     pub(crate) chats: Vec<ChatSummary>,
     pub(crate) folder_chats: Vec<ChatSummary>,
     pub(crate) chat_scroll: SmoothScroller,
+    /// Wraps `chat_scroll.handle` so the virtualized chat list shares the smooth scroller's offset.
+    pub(crate) chat_list_handle: UniformListScrollHandle,
+    loading_chats: bool,
+    chats_exhausted: bool,
     pub(crate) selected_chat_id: Option<i64>,
     pub(crate) forum_chat_id: Option<i64>,
     pub(crate) forum_topics: Vec<ForumTopicSummary>,
@@ -414,6 +419,8 @@ pub(crate) struct DesktopApp {
 
     // Search, drawer, info panel & modals
     pub(crate) active_input: InputTarget,
+    pub(crate) caret: Caret,
+    search_generation: u64,
     pub(crate) global_search_input: String,
     pub(crate) search_results: Vec<ChatSummary>,
     pub(crate) chat_search_open: bool,
@@ -466,6 +473,10 @@ impl DesktopApp {
             ThemeMode::Dark
         };
 
+        let chat_scroll = SmoothScroller::new();
+        let chat_list_handle = UniformListScrollHandle::new();
+        chat_list_handle.0.borrow_mut().base_handle = chat_scroll.handle.clone();
+
         let mut app = Self {
             rt,
             active_client_slot,
@@ -492,7 +503,10 @@ impl DesktopApp {
             active_tab: ChatTab::All,
             chats: Vec::new(),
             folder_chats: Vec::new(),
-            chat_scroll: SmoothScroller::new(),
+            chat_scroll,
+            chat_list_handle,
+            loading_chats: false,
+            chats_exhausted: false,
             selected_chat_id: None,
             forum_chat_id: None,
             forum_topics: Vec::new(),
@@ -503,6 +517,8 @@ impl DesktopApp {
             msg_list: SmoothListScroller::new(),
             loading_older: false,
             active_input: InputTarget::Composer,
+            caret: Caret::default(),
+            search_generation: 0,
             global_search_input: String::new(),
             search_results: Vec::new(),
             chat_search_open: false,
@@ -571,7 +587,8 @@ impl DesktopApp {
         self.forum_topics.iter().find(|t| t.forum_topic_id == tid)
     }
 
-    pub(crate) fn sync_msg_rows(&mut self, force_bottom: bool) {
+    /// Returns `false` when the rows were already up to date and nothing visible changed.
+    pub(crate) fn sync_msg_rows(&mut self, force_bottom: bool) -> bool {
         let showing_search =
             self.chat_search_open && !self.chat_search_input.trim().is_empty();
         let src: &[MessageItem] = if showing_search {
@@ -585,14 +602,14 @@ impl DesktopApp {
             if force_bottom {
                 self.msg_list.scroll_to_bottom();
             }
-            return;
+            return force_bottom;
         }
 
         if force_bottom || self.msg_rows.is_empty() || new_rows.is_empty() {
             self.msg_rows = new_rows;
             self.msg_list.cancel_animation();
             self.msg_list.state.reset(self.msg_rows.len());
-            return;
+            return true;
         }
 
         let old_len = self.msg_rows.len();
@@ -614,7 +631,7 @@ impl DesktopApp {
             if let Some(start) = first_diff {
                 self.msg_list.state.remeasure_items(start..last_diff + 1);
             }
-            return;
+            return true;
         }
 
         // Prepending older history at the top: splice preserves the current viewport anchor cleanly.
@@ -622,7 +639,7 @@ impl DesktopApp {
             let added = new_len - old_len;
             self.msg_rows = new_rows;
             self.msg_list.state.splice(0..0, added);
-            return;
+            return true;
         }
 
         // Appending new message(s) at the bottom.
@@ -634,12 +651,13 @@ impl DesktopApp {
             if at_bottom {
                 self.msg_list.scroll_to_bottom();
             }
-            return;
+            return true;
         }
 
         self.msg_rows = new_rows;
         self.msg_list.cancel_animation();
         self.msg_list.state.reset(self.msg_rows.len());
+        true
     }
 
     fn remeasure_message_row(&self, chat_id: i64, msg_id: i64) {
@@ -875,12 +893,6 @@ impl DesktopApp {
             CoreEvent::ChatListUpdated { chats } => {
                 self.chats = chats;
                 self.sync_folder_chats_from_cache();
-                if self.selected_chat_id.is_none() {
-                    if let Some(first) = self.chats.first() {
-                        let id = first.id;
-                        self.select_chat(id, cx);
-                    }
-                }
             }
             CoreEvent::MessagesUpdated { chat_id, messages } => {
                 if self.selected_chat_id == Some(chat_id) {
@@ -892,27 +904,30 @@ impl DesktopApp {
                     } else {
                         messages
                     };
-                    self.sync_msg_rows(false);
+                    if !self.sync_msg_rows(false) {
+                        return;
+                    }
+                } else {
+                    return;
                 }
             }
             CoreEvent::MessageReceived { message } => {
-                if self.selected_chat_id == Some(message.chat_id) {
-                    if let Some(tid) = self.active_topic_id {
-                        if message.topic_id != Some(tid) {
-                            return;
-                        }
-                    }
-                    if let Some(client) = &self.client {
-                        let stick_to_bottom = self.msg_list.is_near_bottom();
-                        let c = Arc::clone(client);
-                        let cid = message.chat_id;
-                        let mid = message.id;
-                        self.refresh_selected_messages_from_cache();
-                        self.sync_msg_rows(stick_to_bottom);
-                        self.rt.spawn(async move {
-                            let _ = c.mark_messages_read(cid, vec![mid]).await;
-                        });
-                    }
+                // Other chats' previews arrive separately via ChatListUpdated.
+                if self.selected_chat_id != Some(message.chat_id)
+                    || self.active_topic_id.is_some_and(|tid| message.topic_id != Some(tid))
+                {
+                    return;
+                }
+                if let Some(client) = &self.client {
+                    let stick_to_bottom = self.msg_list.is_near_bottom();
+                    let c = Arc::clone(client);
+                    let cid = message.chat_id;
+                    let mid = message.id;
+                    self.refresh_selected_messages_from_cache();
+                    self.sync_msg_rows(stick_to_bottom);
+                    self.rt.spawn(async move {
+                        let _ = c.mark_messages_read(cid, vec![mid]).await;
+                    });
                 }
             }
             CoreEvent::FileUpdated {
@@ -929,25 +944,37 @@ impl DesktopApp {
                     cx.notify();
                     return;
                 };
-                self.downloading_files.remove(&file_id);
+                let mut changed = self.downloading_files.remove(&file_id);
                 if let Some(details) = &mut self.chat_details {
                     for member in &mut details.members {
                         if member.user.avatar_file_id == Some(file_id) {
                             member.user.avatar_path = Some(path.clone());
+                            changed = true;
                         }
                     }
                 }
                 self.refresh_selected_messages_from_cache();
-                self.sync_msg_rows(false);
+                // Chat-list avatars arrive via ChatListUpdated, so only redraw for visible changes.
+                if !self.sync_msg_rows(false) && !changed {
+                    return;
+                }
             }
             CoreEvent::TypingUpdated { chat_id, status } => {
+                let mut found = false;
                 for list in [&mut self.chats, &mut self.folder_chats, &mut self.search_results] {
                     if let Some(c) = list.iter_mut().find(|c| c.id == chat_id) {
+                        found |= c.typing_status != status;
                         c.typing_status = status.clone();
                     }
                 }
+                if !found {
+                    return;
+                }
             }
             CoreEvent::ConnectionStateChanged { state } => {
+                if self.connection_state == state {
+                    return;
+                }
                 self.connection_state = state;
             }
             CoreEvent::ErrorOccurred { message } => {
@@ -989,6 +1016,7 @@ impl DesktopApp {
         self.editing_msg = None;
         self.composer_input.clear();
         self.active_tab = ChatTab::All;
+        self.chats_exhausted = false;
         self.active_input = InputTarget::Composer;
     }
 
@@ -1091,39 +1119,57 @@ impl DesktopApp {
 
     pub(crate) fn select_tab(&mut self, tab: ChatTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.chats_exhausted = false;
         self.sync_folder_chats_from_cache();
         self.refresh_active_tab(cx);
         cx.notify();
     }
 
+    /// Loads the next batch of the active tab (TDLib `loadChats` pages on every call).
     pub(crate) fn refresh_active_tab(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self.active_tab {
-            ChatTab::All => self.request_load_chats(cx),
-            ChatTab::Archive => {
-                self.spawn_core(
-                    cx,
-                    async move { client.load_archived_chats(50).await },
-                    |app, chats, _| {
-                        if app.active_tab == ChatTab::Archive {
+        let tab = self.active_tab;
+        let prev_len = self.displayed_chats().len();
+        self.loading_chats = true;
+        self.spawn_core(
+            cx,
+            async move {
+                // Wrapped so `loading_chats` is reset on errors too.
+                Ok::<_, MiligramError>(match tab {
+                    ChatTab::All => client.load_chats(50).await,
+                    ChatTab::Archive => client.load_archived_chats(50).await,
+                    ChatTab::Folder(fid) => client.load_folder_chats(fid, 50).await,
+                })
+            },
+            move |app, result, _| {
+                app.loading_chats = false;
+                match result {
+                    Err(err) => app.error_banner = Some(format_error_message(&err)),
+                    Ok(chats) if app.active_tab == tab => {
+                        app.chats_exhausted = chats.len() <= prev_len;
+                        if tab == ChatTab::All {
+                            app.chats = chats;
+                        } else {
                             app.folder_chats = chats;
                         }
-                    },
-                );
-            }
-            ChatTab::Folder(fid) => {
-                self.spawn_core(
-                    cx,
-                    async move { client.load_folder_chats(fid, 50).await },
-                    move |app, chats, _| {
-                        if app.active_tab == ChatTab::Folder(fid) {
-                            app.folder_chats = chats;
-                        }
-                    },
-                );
-            }
+                    }
+                    Ok(_) => {}
+                }
+            },
+        );
+    }
+
+    fn maybe_load_more_chats(&mut self, cx: &mut Context<Self>) {
+        let s = &self.chat_scroll;
+        let near_end = s.max_y() + s.current_y() < 400.0;
+        if near_end
+            && !self.loading_chats
+            && !self.chats_exhausted
+            && self.global_search_input.trim().is_empty()
+        {
+            self.refresh_active_tab(cx);
         }
     }
 
@@ -1382,6 +1428,7 @@ impl DesktopApp {
         if self.chat_scroll.apply_event(event.delta) {
             self.schedule_chat_scroll_frame(window, cx);
         }
+        self.maybe_load_more_chats(cx);
         cx.notify();
     }
 
@@ -1392,6 +1439,7 @@ impl DesktopApp {
                 if app.chat_scroll.tick() {
                     app.schedule_chat_scroll_frame(window, cx);
                 }
+                app.maybe_load_more_chats(cx);
                 cx.notify();
             });
         });
@@ -1492,7 +1540,25 @@ impl DesktopApp {
         cx.notify();
     }
 
+    /// Runs `search` once typing pauses for 300ms; any newer keystroke or direct run supersedes it.
+    fn debounce_search(&mut self, cx: &mut Context<Self>, search: fn(&mut Self, &mut Context<Self>)) {
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.search_generation == generation {
+                    search(app, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn run_global_search(&mut self, cx: &mut Context<Self>) {
+        self.search_generation += 1;
         let query = self.global_search_input.trim().to_string();
         if query.is_empty() {
             self.search_results.clear();
@@ -1534,6 +1600,7 @@ impl DesktopApp {
     }
 
     fn run_chat_search(&mut self, cx: &mut Context<Self>) {
+        self.search_generation += 1;
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -2084,34 +2151,86 @@ impl DesktopApp {
         cx.notify();
     }
 
-    fn active_input_mut(&mut self) -> Option<&mut String> {
-        if self.is_in_setup() {
-            return match self.login_field {
-                LoginField::ApiId => Some(&mut self.api_id_input),
-                LoginField::ApiHash => Some(&mut self.api_hash_input),
-                LoginField::UseTestDc => None,
-            };
-        }
-        match self.auth_state {
-            AuthState::WaitPhoneNumber | AuthState::WaitOtherDeviceConfirmation { .. }
-                if !self.qr_login_preferred =>
-            {
-                Some(&mut self.phone_input)
+    /// The focused text buffer plus its caret (re-synced if focus moved or the text was replaced).
+    fn active_input_mut(&mut self) -> Option<(&mut String, &mut Caret)> {
+        let buf = if self.is_in_setup() {
+            match self.login_field {
+                LoginField::ApiId => &mut self.api_id_input,
+                LoginField::ApiHash => &mut self.api_hash_input,
+                LoginField::UseTestDc => return None,
             }
-            AuthState::WaitCode { .. } => Some(&mut self.code_input),
-            AuthState::WaitPassword { .. } => Some(&mut self.password_input),
-            AuthState::Ready => match self.active_input {
-                InputTarget::Composer => Some(&mut self.composer_input),
-                InputTarget::GlobalSearch => Some(&mut self.global_search_input),
-                InputTarget::ChatSearch => Some(&mut self.chat_search_input),
-                InputTarget::ContactSearch => Some(&mut self.contact_search_input),
-                InputTarget::GroupTitle => Some(&mut self.group_title_input),
-                InputTarget::ChannelTitle => Some(&mut self.channel_title_input),
-                InputTarget::ChannelDesc => Some(&mut self.channel_desc_input),
-                InputTarget::ForwardFilter => Some(&mut self.forward_filter_input),
-            },
-            _ => None,
+        } else {
+            match self.auth_state {
+                AuthState::WaitPhoneNumber | AuthState::WaitOtherDeviceConfirmation { .. }
+                    if !self.qr_login_preferred =>
+                {
+                    &mut self.phone_input
+                }
+                AuthState::WaitCode { .. } => &mut self.code_input,
+                AuthState::WaitPassword { .. } => &mut self.password_input,
+                AuthState::Ready => match self.active_input {
+                    InputTarget::Composer => &mut self.composer_input,
+                    InputTarget::GlobalSearch => &mut self.global_search_input,
+                    InputTarget::ChatSearch => &mut self.chat_search_input,
+                    InputTarget::ContactSearch => &mut self.contact_search_input,
+                    InputTarget::GroupTitle => &mut self.group_title_input,
+                    InputTarget::ChannelTitle => &mut self.channel_title_input,
+                    InputTarget::ChannelDesc => &mut self.channel_desc_input,
+                    InputTarget::ForwardFilter => &mut self.forward_filter_input,
+                },
+                _ => return None,
+            }
+        };
+        self.caret = self.caret.synced(buf_owner(buf), buf);
+        Some((buf, &mut self.caret))
+    }
+
+    /// Renders a text field's value (or placeholder) with a caret / selection when `focused`.
+    pub(crate) fn field_display(
+        &self,
+        value: &String,
+        placeholder: &str,
+        masked: bool,
+        focused: bool,
+    ) -> StyledText {
+        let shown = if masked {
+            "•".repeat(value.chars().count())
+        } else {
+            value.clone()
+        };
+        if !focused {
+            return StyledText::new(if value.is_empty() { placeholder.to_string() } else { shown });
         }
+        let accent: Hsla = Palette::c(Palette::for_theme(self.theme_mode).accent).into();
+        let caret_style = HighlightStyle {
+            color: Some(accent),
+            ..Default::default()
+        };
+        if value.is_empty() {
+            return StyledText::new(format!("|{placeholder}")).with_highlights([(0..1, caret_style)]);
+        }
+        let caret = self.caret.synced(buf_owner(value), value);
+        let to_shown = |i: usize| {
+            if masked {
+                value[..i].chars().count() * '•'.len_utf8()
+            } else {
+                i
+            }
+        };
+        if let Some(sel) = caret.selection() {
+            let background = Hsla { a: 0.35, ..accent };
+            return StyledText::new(shown).with_highlights([(
+                to_shown(sel.start)..to_shown(sel.end),
+                HighlightStyle {
+                    background_color: Some(background),
+                    ..Default::default()
+                },
+            )]);
+        }
+        let at = to_shown(caret.pos);
+        let mut text = shown;
+        text.insert(at, '|');
+        StyledText::new(text).with_highlights([(at..at + 1, caret_style)])
     }
 
     fn handle_key_down(
@@ -2177,14 +2296,33 @@ impl DesktopApp {
             }
         }
 
-        // Clipboard paste into active input (Ctrl+V / Cmd+V).
+        // Only the composer is multi-line (Shift+Enter, pasted newlines).
+        let multiline = !self.is_in_setup()
+            && self.auth_state == AuthState::Ready
+            && self.active_input == InputTarget::Composer;
+
+        // Clipboard: Ctrl+V pastes at the caret, Ctrl+C / Ctrl+X copy / cut the selection.
         if cmd && ks.key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let single_line: String = text.chars().filter(|c| !c.is_control()).collect();
-                if let Some(buf) = self.active_input_mut() {
-                    buf.push_str(&single_line);
+                if let Some((buf, caret)) = self.active_input_mut() {
+                    caret.insert(buf, &paste_text(&text, multiline));
                     self.on_active_input_changed(cx);
                     cx.notify();
+                }
+            }
+            return;
+        }
+        if cmd && (ks.key.eq_ignore_ascii_case("c") || ks.key.eq_ignore_ascii_case("x")) {
+            let cut = ks.key.eq_ignore_ascii_case("x");
+            let masked = matches!(self.auth_state, AuthState::WaitPassword { .. });
+            if let Some((buf, caret)) = self.active_input_mut().filter(|_| !masked) {
+                if let Some(sel) = caret.selection() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(buf[sel].to_string()));
+                    if cut {
+                        caret.insert(buf, "");
+                        self.on_active_input_changed(cx);
+                        cx.notify();
+                    }
                 }
             }
             return;
@@ -2209,6 +2347,15 @@ impl DesktopApp {
                 cx.notify();
                 return;
             }
+        }
+
+        if ks.key == "enter" && ks.modifiers.shift && multiline {
+            if let Some((buf, caret)) = self.active_input_mut() {
+                caret.insert(buf, "\n");
+                self.on_active_input_changed(cx);
+                cx.notify();
+            }
+            return;
         }
 
         if ks.key == "enter" {
@@ -2237,14 +2384,17 @@ impl DesktopApp {
             return;
         }
 
-        if let Some(buf) = self.active_input_mut() {
-            if apply_text_keystroke(
+        if let Some((buf, caret)) = self.active_input_mut() {
+            if let Some(changed) = caret.apply_key(
                 buf,
                 &ks.key,
                 ks.key_char.as_deref(),
                 cmd || ks.modifiers.alt,
+                ks.modifiers.shift,
             ) {
-                self.on_active_input_changed(cx);
+                if changed {
+                    self.on_active_input_changed(cx);
+                }
                 cx.notify();
             }
         }
@@ -2260,15 +2410,15 @@ impl DesktopApp {
                     self.maybe_send_typing();
                 }
             }
-            InputTarget::GlobalSearch => self.run_global_search(cx),
-            InputTarget::ChatSearch => self.run_chat_search(cx),
+            InputTarget::GlobalSearch => self.debounce_search(cx, Self::run_global_search),
+            InputTarget::ChatSearch => self.debounce_search(cx, Self::run_chat_search),
             _ => {}
         }
     }
 }
 
 impl Render for DesktopApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_theme(self.theme_mode);
         let root = div()
             .size_full()
@@ -2276,7 +2426,8 @@ impl Render for DesktopApp {
             .on_key_down(cx.listener(Self::handle_key_down));
 
         if self.auth_state == AuthState::Ready {
-            root.child(self.render_main(palette, cx))
+            let viewport_w = f32::from(window.viewport_size().width);
+            root.child(self.render_main(palette, viewport_w, cx))
         } else {
             root.child(self.render_login(palette, cx))
         }
@@ -2306,6 +2457,18 @@ fn next_sort_mode(mode: ChatSortMode) -> ChatSortMode {
     }
 }
 
+/// Human label for TDLib's `connectionState*` names (unknown names pass through).
+pub(crate) fn connection_label(state: &str) -> &str {
+    match state {
+        "Ready" => "Connected",
+        "ConnectingToProxy" => "Connecting to proxy…",
+        "WaitingForNetwork" => "Waiting for network…",
+        "Updating" => "Updating…",
+        "Connecting" => "Connecting…",
+        other => other,
+    }
+}
+
 pub(crate) fn sort_mode_label(mode: ChatSortMode) -> &'static str {
     match mode {
         ChatSortMode::Default => "Default",
@@ -2315,50 +2478,146 @@ pub(crate) fn sort_mode_label(mode: ChatSortMode) -> &'static str {
     }
 }
 
-pub(crate) fn field_display(value: &str, placeholder: &str, masked: bool) -> String {
-    if value.is_empty() {
-        placeholder.to_string()
-    } else if masked {
-        "•".repeat(value.chars().count())
-    } else {
-        value.to_string()
+/// Identity of a text buffer (its address inside `DesktopApp`) so the caret follows focus.
+fn buf_owner(buf: &String) -> usize {
+    buf as *const String as usize
+}
+
+// ponytail: caret/selection editing over plain Strings; no IME (dead keys, compose, CJK) and no
+// mouse placement. Upgrade path: a text-field element implementing GPUI `EntityInputHandler`.
+/// Caret and optional selection anchor (byte offsets) for the single focused text field.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Caret {
+    owner: usize,
+    seen_len: usize,
+    pos: usize,
+    anchor: Option<usize>,
+}
+
+impl Caret {
+    /// Snap to the end when focus moved to another buffer or the text changed outside the editor.
+    fn synced(self, owner: usize, buf: &str) -> Self {
+        let valid = self.owner == owner
+            && self.seen_len == buf.len()
+            && buf.is_char_boundary(self.pos)
+            && self.anchor.is_none_or(|a| buf.is_char_boundary(a));
+        if valid {
+            self
+        } else {
+            Caret {
+                owner,
+                seen_len: buf.len(),
+                pos: buf.len(),
+                anchor: None,
+            }
+        }
+    }
+
+    fn selection(&self) -> Option<Range<usize>> {
+        let a = self.anchor.filter(|&a| a != self.pos)?;
+        Some(a.min(self.pos)..a.max(self.pos))
+    }
+
+    /// Replace the selection (or insert at the caret) with `text`.
+    fn insert(&mut self, buf: &mut String, text: &str) {
+        let range = self.selection().unwrap_or(self.pos..self.pos);
+        buf.replace_range(range.clone(), text);
+        self.pos = range.start + text.len();
+        self.anchor = None;
+        self.seen_len = buf.len();
+    }
+
+    /// Apply one keystroke. `None` = not an editing key, `Some(true)` = text changed,
+    /// `Some(false)` = only the caret/selection moved.
+    fn apply_key(
+        &mut self,
+        buf: &mut String,
+        key: &str,
+        key_char: Option<&str>,
+        cmd: bool,
+        shift: bool,
+    ) -> Option<bool> {
+        let (pos, len, sel) = (self.pos, buf.len(), self.selection());
+        match key {
+            "left" | "right" | "home" | "end" => {
+                self.pos = match (key, &sel) {
+                    ("left", Some(r)) if !shift => r.start,
+                    ("right", Some(r)) if !shift => r.end,
+                    ("left", _) if cmd => word_start_before(buf, pos),
+                    ("left", _) => prev_char(buf, pos),
+                    ("right", _) if cmd => word_end_after(buf, pos),
+                    ("right", _) => next_char(buf, pos),
+                    ("home", _) => buf[..pos].rfind('\n').map_or(0, |i| i + 1),
+                    _ => buf[pos..].find('\n').map_or(len, |i| pos + i),
+                };
+                self.anchor = if shift { self.anchor.or(Some(pos)) } else { None };
+                return Some(false);
+            }
+            "backspace" | "delete" => {
+                let range = sel.unwrap_or_else(|| match (key, cmd) {
+                    ("backspace", true) => word_start_before(buf, pos)..pos,
+                    ("backspace", false) => prev_char(buf, pos)..pos,
+                    (_, true) => pos..word_end_after(buf, pos),
+                    _ => pos..next_char(buf, pos),
+                });
+                if range.is_empty() {
+                    return Some(false);
+                }
+                self.pos = range.start;
+                self.anchor = Some(range.end);
+                self.insert(buf, "");
+            }
+            k if cmd && k.eq_ignore_ascii_case("a") => {
+                self.anchor = Some(0);
+                self.pos = len;
+                return Some(false);
+            }
+            k if cmd && k.eq_ignore_ascii_case("u") => {
+                if buf.is_empty() {
+                    return Some(false);
+                }
+                self.anchor = Some(0);
+                self.pos = len;
+                self.insert(buf, "");
+            }
+            _ if cmd => return None,
+            "space" if key_char.is_none() => self.insert(buf, " "),
+            _ => {
+                let ch = key_char.filter(|c| !c.is_empty() && !c.chars().all(char::is_control))?;
+                self.insert(buf, ch);
+            }
+        }
+        Some(true)
     }
 }
 
-// shortcut: single-cursor end-of-buffer editing (no inline caret/selection); upgrade to GPUI EntityInputHandler when IME or mid-string cursor editing is needed.
-fn apply_text_keystroke(
-    buf: &mut String,
-    key: &str,
-    key_char: Option<&str>,
-    has_command_modifier: bool,
-) -> bool {
-    if key == "backspace" {
-        if has_command_modifier {
-            if buf.is_empty() {
-                return false;
-            }
-            buf.clear();
-            return true;
-        }
-        return buf.pop().is_some();
-    }
-    if has_command_modifier {
-        if key.eq_ignore_ascii_case("u") && !buf.is_empty() {
-            buf.clear();
-            return true;
-        }
-        return false;
-    }
-    if let Some(ch) = key_char {
-        if !ch.is_empty() && !ch.chars().all(char::is_control) {
-            buf.push_str(ch);
-            return true;
-        }
-    } else if key == "space" {
-        buf.push(' ');
-        return true;
-    }
-    false
+fn prev_char(s: &str, i: usize) -> usize {
+    s[..i].char_indices().next_back().map_or(0, |(j, _)| j)
+}
+
+fn next_char(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
+}
+
+/// Start of the word before `i` (skipping trailing whitespace first), like Ctrl+Backspace.
+fn word_start_before(s: &str, i: usize) -> usize {
+    s[..i]
+        .trim_end()
+        .trim_end_matches(|c: char| !c.is_whitespace())
+        .len()
+}
+
+/// End of the word after `i` (skipping leading whitespace first), like Ctrl+Delete.
+fn word_end_after(s: &str, i: usize) -> usize {
+    let rest = s[i..].trim_start();
+    s.len() - rest.trim_start_matches(|c: char| !c.is_whitespace()).len()
+}
+
+/// Clipboard text for an input: multi-line fields keep `\n`, single-line fields drop line breaks.
+fn paste_text(text: &str, multiline: bool) -> String {
+    text.chars()
+        .filter(|&c| (multiline && c == '\n') || !c.is_control())
+        .collect()
 }
 
 fn data_dirs_for_mode(use_test_dc: bool) -> (PathBuf, PathBuf) {
@@ -2460,16 +2719,53 @@ mod tests {
     }
 
     #[test]
-    fn text_keystroke_handles_typing_backspace_and_modifiers() {
-        let mut s = String::new();
-        assert!(apply_text_keystroke(&mut s, "a", Some("a"), false));
-        assert!(apply_text_keystroke(&mut s, "b", Some("B"), false));
-        assert!(!apply_text_keystroke(&mut s, "c", Some("c"), true));
-        assert_eq!(s, "aB");
-        assert!(apply_text_keystroke(&mut s, "backspace", None, false));
+    fn caret_editing_inserts_mid_string_and_deletes_words() {
+        let mut s = String::from("hello world");
+        let mut c = Caret::default().synced(1, &s);
+        assert_eq!(c.pos, s.len());
+        // Typing with Ctrl is not text input.
+        assert_eq!(c.apply_key(&mut s, "c", Some("c"), true, false), None);
+        // Move left 5 chars and insert mid-string.
+        for _ in 0..5 {
+            assert_eq!(c.apply_key(&mut s, "left", None, false, false), Some(false));
+        }
+        assert_eq!(c.apply_key(&mut s, "ğ", Some("ğ"), false, false), Some(true));
+        assert_eq!(s, "hello ğworld");
+        // Ctrl+Backspace deletes the previous word, not the whole buffer.
+        c.apply_key(&mut s, "end", None, false, false);
+        assert_eq!(c.apply_key(&mut s, "backspace", None, true, false), Some(true));
+        assert_eq!(s, "hello ");
+        assert_eq!(c.apply_key(&mut s, "backspace", None, true, false), Some(true));
+        assert_eq!(s, "");
+        // Select-all then typing replaces everything; Backspace on a multi-byte char is safe.
+        s.push_str("aé");
+        let mut c = c.synced(1, &s);
+        c.apply_key(&mut s, "backspace", None, false, false);
         assert_eq!(s, "a");
-        assert!(apply_text_keystroke(&mut s, "u", None, true));
+        c.apply_key(&mut s, "a", None, true, false);
+        assert_eq!(c.selection(), Some(0..1));
+        c.apply_key(&mut s, "z", Some("z"), false, false);
+        assert_eq!(s, "z");
+        // Shift+Left selects, Delete removes the selection.
+        c.apply_key(&mut s, "left", None, false, true);
+        assert_eq!(c.apply_key(&mut s, "delete", None, false, false), Some(true));
         assert!(s.is_empty());
+        // External rewrite (e.g. draft restore) snaps the caret to the end.
+        let s2 = String::from("draft");
+        assert_eq!(c.synced(1, &s2).pos, 5);
+    }
+
+    #[test]
+    fn paste_keeps_newlines_only_for_multiline_fields() {
+        assert_eq!(paste_text("a\r\nb\tc", true), "a\nbc");
+        assert_eq!(paste_text("a\r\nb", false), "ab");
+        let mut s = String::from("ac");
+        let mut c = Caret::default().synced(1, &s);
+        c.apply_key(&mut s, "left", None, false, false);
+        c.insert(&mut s, &paste_text("1\n2", true));
+        assert_eq!(s, "a1\n2c");
+        c.apply_key(&mut s, "home", None, false, false);
+        assert_eq!(c.pos, 3);
     }
 
     #[test]
@@ -2508,13 +2804,24 @@ mod tests {
     fn styled_runs_merge_overlapping_spans_on_utf8_boundaries() {
         use crate::ui::build_styled_runs;
         use gpui::{FontStyle, FontWeight};
-        use miligram_core::{render_rich_text};
+        use miligram_core::{FormattedSpan, TextSpanKind, render_rich_text};
 
-        let rendered = render_rich_text(
-            "## Arı **SİHA** Takımı\n*İtalik* ve [Site](https://example.com) + https://t.me/test"
-                .into(),
-            vec![],
-        );
+        // Markdown is parsed by TDLib now, so feed entity spans (overlapping bold/italic) directly.
+        let text = "Arı SİHA Takımı\nİtalik ve Site + https://t.me/test";
+        let at = |needle: &str| text.find(needle).unwrap() as u32;
+        let span = |start: u32, end: u32, kind, url: Option<&str>| FormattedSpan {
+            start,
+            end,
+            kind,
+            url: url.map(str::to_string),
+        };
+        let entities = vec![
+            span(at("SİHA"), at(" Takımı"), TextSpanKind::Bold, None),
+            span(at("İHA"), at("\n"), TextSpanKind::Italic, None),
+            span(at("İtalik"), at(" ve"), TextSpanKind::Italic, None),
+            span(at("Site"), at(" +"), TextSpanKind::Link, Some("https://example.com")),
+        ];
+        let rendered = render_rich_text(text.into(), entities);
         let p = Palette::for_theme(ThemeMode::Dark);
         let (highlights, link_ranges, link_urls) =
             build_styled_runs(&rendered.plain_text, &rendered.spans, p);
