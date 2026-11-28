@@ -5,9 +5,9 @@
 mod theme;
 mod ui;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,10 +23,12 @@ use miligram_core::{
     default_preferences, format_date_label, load_env_credentials,
 };
 use qrcode::{Color as QrColor, QrCode};
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::theme::{Palette, ThemeMode, is_photo_send_extension, pick_file_native};
+use crate::ui::{CachedRichText, RichTextCacheKey};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginField {
@@ -203,13 +205,25 @@ impl SmoothScroller {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScrollTarget {
+    Chats,
+    Topics,
+    Info,
+    Messages,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum MessageRow {
     DateSeparator(String),
-    Message(MessageItem),
+    Message(Arc<MessageItem>),
 }
 
-pub(crate) fn build_message_rows(messages: &[MessageItem]) -> Vec<MessageRow> {
+fn wrap_messages(messages: Vec<MessageItem>) -> Vec<Arc<MessageItem>> {
+    messages.into_iter().map(Arc::new).collect()
+}
+
+pub(crate) fn build_message_rows(messages: &[Arc<MessageItem>]) -> Vec<MessageRow> {
     let mut rows = Vec::with_capacity(messages.len() + 4);
     let mut last_date = String::new();
     for msg in messages {
@@ -218,7 +232,7 @@ pub(crate) fn build_message_rows(messages: &[MessageItem]) -> Vec<MessageRow> {
             last_date = date_label.clone();
             rows.push(MessageRow::DateSeparator(date_label));
         }
-        rows.push(MessageRow::Message(msg.clone()));
+        rows.push(MessageRow::Message(Arc::clone(msg)));
     }
     rows
 }
@@ -391,6 +405,7 @@ pub(crate) struct DesktopApp {
     pub(crate) phone_input: String,
     pub(crate) code_input: String,
     pub(crate) password_input: String,
+    pub(crate) editing_phone: bool,
 
     // Reactive core projection
     pub(crate) auth_state: AuthState,
@@ -412,9 +427,10 @@ pub(crate) struct DesktopApp {
     pub(crate) forum_topics: Vec<ForumTopicSummary>,
     pub(crate) active_topic_id: Option<i32>,
     pub(crate) topic_scroll: SmoothScroller,
-    pub(crate) messages: Vec<MessageItem>,
+    pub(crate) messages: Vec<Arc<MessageItem>>,
     pub(crate) msg_rows: Vec<MessageRow>,
     pub(crate) msg_list: SmoothListScroller,
+    pub(crate) rich_text_cache: HashMap<RichTextCacheKey, Arc<CachedRichText>>,
     loading_older: bool,
 
     // Search, drawer, info panel & modals
@@ -425,7 +441,7 @@ pub(crate) struct DesktopApp {
     pub(crate) search_results: Vec<ChatSummary>,
     pub(crate) chat_search_open: bool,
     pub(crate) chat_search_input: String,
-    pub(crate) chat_search_results: Vec<MessageItem>,
+    pub(crate) chat_search_results: Vec<Arc<MessageItem>>,
     pub(crate) chat_info_open: bool,
     pub(crate) chat_details: Option<ChatDetails>,
     pub(crate) chat_details_loading: bool,
@@ -466,12 +482,10 @@ impl DesktopApp {
             env.api_id.is_some() && env.api_hash.as_deref().is_some_and(|h| !h.is_empty());
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let prefs = default_preferences();
-        let theme_mode = if prefs.amoled_black_theme {
-            ThemeMode::Amoled
-        } else {
-            ThemeMode::Dark
-        };
+        let (theme_mode, prefs) = prefs_file_path()
+            .as_deref()
+            .map(load_stored_prefs)
+            .unwrap_or_else(default_theme_and_prefs);
 
         let chat_scroll = SmoothScroller::new();
         let chat_list_handle = UniformListScrollHandle::new();
@@ -494,6 +508,7 @@ impl DesktopApp {
             phone_input: String::new(),
             code_input: String::new(),
             password_input: String::new(),
+            editing_phone: false,
             auth_state: AuthState::Uninitialized,
             connection_state: "Disconnected".to_string(),
             prefs,
@@ -515,6 +530,7 @@ impl DesktopApp {
             messages: Vec::new(),
             msg_rows: Vec::new(),
             msg_list: SmoothListScroller::new(),
+            rich_text_cache: HashMap::new(),
             loading_older: false,
             active_input: InputTarget::Composer,
             caret: Caret::default(),
@@ -591,7 +607,7 @@ impl DesktopApp {
     pub(crate) fn sync_msg_rows(&mut self, force_bottom: bool) -> bool {
         let showing_search =
             self.chat_search_open && !self.chat_search_input.trim().is_empty();
-        let src: &[MessageItem] = if showing_search {
+        let src: &[Arc<MessageItem>] = if showing_search {
             &self.chat_search_results
         } else {
             &self.messages
@@ -672,11 +688,11 @@ impl DesktopApp {
         let (Some(client), Some(cid)) = (&self.client, self.selected_chat_id) else {
             return;
         };
-        self.messages = if let Some(tid) = self.active_topic_id {
+        self.messages = wrap_messages(if let Some(tid) = self.active_topic_id {
             client.messages_for_topic(cid, tid)
         } else {
             client.messages_for_chat(cid)
-        };
+        });
     }
 
     pub(crate) fn connect(&mut self, cx: &mut Context<Self>) {
@@ -865,6 +881,7 @@ impl DesktopApp {
                     self.qr_cache = None;
                 }
                 self.auth_state = state;
+                self.editing_phone = false;
                 self.error_banner = None;
                 self.busy = false;
                 if self.auth_state == AuthState::WaitPhoneNumber {
@@ -896,14 +913,14 @@ impl DesktopApp {
             }
             CoreEvent::MessagesUpdated { chat_id, messages } => {
                 if self.selected_chat_id == Some(chat_id) {
-                    self.messages = if let Some(tid) = self.active_topic_id {
+                    self.messages = wrap_messages(if let Some(tid) = self.active_topic_id {
                         messages
                             .into_iter()
                             .filter(|m| m.topic_id == Some(tid))
                             .collect()
                     } else {
                         messages
-                    };
+                    });
                     if !self.sync_msg_rows(false) {
                         return;
                     }
@@ -982,6 +999,9 @@ impl DesktopApp {
                 self.busy = false;
             }
             CoreEvent::PushRegistered { .. } => {}
+            CoreEvent::NotificationReceived { .. } | CoreEvent::NotificationCleared { .. } => {
+                return;
+            }
         }
         cx.notify();
     }
@@ -994,6 +1014,7 @@ impl DesktopApp {
         self.search_results.clear();
         self.messages.clear();
         self.msg_rows.clear();
+        self.rich_text_cache.clear();
         self.msg_list.cancel_animation();
         self.msg_list.state.reset(0);
         self.selected_chat_id = None;
@@ -1072,6 +1093,22 @@ impl DesktopApp {
                     |_, _, _| {},
                 );
             }
+            AuthState::WaitCode { .. }
+            | AuthState::WaitPassword { .. }
+            | AuthState::WaitRegistration
+                if self.editing_phone =>
+            {
+                let phone = self.phone_input.clone();
+                self.busy = true;
+                self.spawn_core(
+                    cx,
+                    async move { client.submit_phone_number(phone).await },
+                    |app, _, _| {
+                        app.editing_phone = false;
+                        app.code_input.clear();
+                    },
+                );
+            }
             AuthState::WaitCode { .. } => {
                 let code = self.code_input.clone();
                 self.busy = true;
@@ -1092,6 +1129,12 @@ impl DesktopApp {
             }
             _ => {}
         }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_edit_phone(&mut self, cx: &mut Context<Self>) {
+        self.editing_phone = !self.editing_phone;
+        self.error_banner = None;
         cx.notify();
     }
 
@@ -1204,6 +1247,7 @@ impl DesktopApp {
         self.reply_to = None;
         self.editing_msg = None;
         self.loading_older = false;
+        self.rich_text_cache.clear();
         self.chat_search_open = false;
         self.chat_search_input.clear();
         self.chat_search_results.clear();
@@ -1271,7 +1315,7 @@ impl DesktopApp {
                                 if app.selected_chat_id == Some(chat_id)
                                     && app.active_topic_id.is_none()
                                 {
-                                    app.messages = msgs;
+                                    app.messages = wrap_messages(msgs);
                                     app.sync_msg_rows(true);
                                 }
                             },
@@ -1286,7 +1330,7 @@ impl DesktopApp {
         self.forum_chat_id = None;
         self.forum_topics.clear();
         self.active_topic_id = None;
-        self.messages = client.messages_for_chat(chat_id);
+        self.messages = wrap_messages(client.messages_for_chat(chat_id));
         self.sync_msg_rows(true);
 
         let client_read = Arc::clone(&client);
@@ -1296,7 +1340,7 @@ impl DesktopApp {
             move |app, msgs, _| {
                 if app.selected_chat_id == Some(chat_id) && app.active_topic_id.is_none() {
                     let ids: Vec<i64> = msgs.iter().map(|m| m.id).collect();
-                    app.messages = msgs;
+                    app.messages = wrap_messages(msgs);
                     app.sync_msg_rows(true);
                     app.rt.spawn(async move {
                         let _ = client_read.mark_messages_read(chat_id, ids).await;
@@ -1321,6 +1365,7 @@ impl DesktopApp {
         self.reply_to = None;
         self.editing_msg = None;
         self.loading_older = false;
+        self.rich_text_cache.clear();
         self.chat_search_open = false;
         self.chat_search_input.clear();
         self.chat_search_results.clear();
@@ -1330,7 +1375,7 @@ impl DesktopApp {
             cx.notify();
             return;
         };
-        self.messages = client.messages_for_topic(chat_id, topic_id);
+        self.messages = wrap_messages(client.messages_for_topic(chat_id, topic_id));
         self.sync_msg_rows(true);
 
         let client_read = Arc::clone(&client);
@@ -1340,7 +1385,7 @@ impl DesktopApp {
             move |app, msgs, _| {
                 if app.selected_chat_id == Some(chat_id) && app.active_topic_id == Some(topic_id) {
                     let ids: Vec<i64> = msgs.iter().map(|m| m.id).collect();
-                    app.messages = msgs;
+                    app.messages = wrap_messages(msgs);
                     app.sync_msg_rows(true);
                     app.rt.spawn(async move {
                         let _ = client_read.mark_messages_read(chat_id, ids).await;
@@ -1357,6 +1402,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn toggle_chat_info(&mut self, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
         self.chat_info_open = !self.chat_info_open;
         if self.chat_info_open {
             self.info_scroll.scroll_to_top();
@@ -1412,99 +1458,46 @@ impl DesktopApp {
                     && app.active_topic_id == topic_id
                     && msgs.len() > prev_count
                 {
-                    app.messages = msgs;
+                    app.messages = wrap_messages(msgs);
                     app.sync_msg_rows(false);
                 }
             },
         );
     }
 
-    pub(crate) fn handle_chat_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.chat_scroll.apply_event(event.delta) {
-            self.schedule_chat_scroll_frame(window, cx);
+    fn smooth_scroller_mut(&mut self, target: ScrollTarget) -> Option<&mut SmoothScroller> {
+        match target {
+            ScrollTarget::Chats => Some(&mut self.chat_scroll),
+            ScrollTarget::Topics => Some(&mut self.topic_scroll),
+            ScrollTarget::Info => Some(&mut self.info_scroll),
+            ScrollTarget::Messages => None,
         }
-        self.maybe_load_more_chats(cx);
-        cx.notify();
     }
 
-    fn schedule_chat_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
-            let _ = entity.update(cx, |app, cx| {
-                if app.chat_scroll.tick() {
-                    app.schedule_chat_scroll_frame(window, cx);
-                }
-                app.maybe_load_more_chats(cx);
-                cx.notify();
-            });
-        });
-    }
-
-    pub(crate) fn handle_topic_scroll(
+    pub(crate) fn handle_scroll(
         &mut self,
+        target: ScrollTarget,
         event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.topic_scroll.apply_event(event.delta) {
-            self.schedule_topic_scroll_frame(window, cx);
+        if let Some(scroller) = self.smooth_scroller_mut(target) {
+            cx.stop_propagation();
+            if scroller.apply_event(event.delta) {
+                self.schedule_scroll_frame(target, window, cx);
+            }
+            if matches!(target, ScrollTarget::Chats) {
+                self.maybe_load_more_chats(cx);
+            }
+            cx.notify();
+            return;
         }
-        cx.notify();
-    }
-
-    fn schedule_topic_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
-            let _ = entity.update(cx, |app, cx| {
-                if app.topic_scroll.tick() {
-                    app.schedule_topic_scroll_frame(window, cx);
-                }
-                cx.notify();
-            });
-        });
-    }
-
-    pub(crate) fn handle_info_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.info_scroll.apply_event(event.delta) {
-            self.schedule_info_scroll_frame(window, cx);
-        }
-        cx.notify();
-    }
-
-    fn schedule_info_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity().downgrade();
-        window.on_next_frame(move |window, cx| {
-            let _ = entity.update(cx, |app, cx| {
-                if app.info_scroll.tick() {
-                    app.schedule_info_scroll_frame(window, cx);
-                }
-                cx.notify();
-            });
-        });
-    }
-
-    pub(crate) fn handle_msg_list_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         match event.delta {
             ScrollDelta::Lines(lines) => {
                 // Smoothly glide discrete mouse-wheel ticks into ListState without double-scrolling.
                 cx.stop_propagation();
                 if self.msg_list.apply_lines(lines.y) {
-                    self.schedule_msg_list_scroll_frame(window, cx);
+                    self.schedule_scroll_frame(ScrollTarget::Messages, window, cx);
                 }
                 self.maybe_load_older_messages(cx);
                 cx.notify();
@@ -1517,14 +1510,27 @@ impl DesktopApp {
         }
     }
 
-    fn schedule_msg_list_scroll_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_scroll_frame(
+        &self,
+        target: ScrollTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let _ = entity.update(cx, |app, cx| {
-                let still_going = app.msg_list.tick();
-                app.maybe_load_older_messages(cx);
+                let still_going = if let Some(scroller) = app.smooth_scroller_mut(target) {
+                    scroller.tick()
+                } else {
+                    app.msg_list.tick()
+                };
+                match target {
+                    ScrollTarget::Chats => app.maybe_load_more_chats(cx),
+                    ScrollTarget::Messages => app.maybe_load_older_messages(cx),
+                    _ => {}
+                }
                 if still_going {
-                    app.schedule_msg_list_scroll_frame(window, cx);
+                    app.schedule_scroll_frame(target, window, cx);
                 }
                 cx.notify();
             });
@@ -1581,6 +1587,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn toggle_chat_search(&mut self, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
         if self.chat_search_open {
             self.close_chat_search(cx);
         } else {
@@ -1619,7 +1626,7 @@ impl DesktopApp {
                 if app.selected_chat_id == Some(chat_id)
                     && app.chat_search_input.trim() == expected_query
                 {
-                    app.chat_search_results = results;
+                    app.chat_search_results = wrap_messages(results);
                     app.sync_msg_rows(true);
                 }
             },
@@ -1629,6 +1636,7 @@ impl DesktopApp {
     // ---- Drawer & Overlays ----
 
     pub(crate) fn open_drawer(&mut self, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
         self.drawer_open = true;
         if self.me.is_none() {
             self.request_get_me(cx);
@@ -1637,6 +1645,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn open_overlay(&mut self, overlay: Overlay, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
         self.drawer_open = false;
         self.overlay = Some(overlay);
         cx.notify();
@@ -1885,12 +1894,31 @@ impl DesktopApp {
         );
     }
 
+    pub(crate) fn clear_pending_delete(&mut self) {
+        if let Some((dc, dm)) = self.pending_delete.take() {
+            self.remeasure_message_row(dc, dm);
+        }
+    }
+
+    pub(crate) fn focus_input(&mut self, target: InputTarget, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
+        self.active_input = target;
+        cx.notify();
+    }
+
+    pub(crate) fn copy_message_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
     pub(crate) fn toggle_reaction_picker(
         &mut self,
         chat_id: i64,
         message_id: i64,
         cx: &mut Context<Self>,
     ) {
+        self.clear_pending_delete();
         let prev = self.reacting_to;
         let target = Some((chat_id, message_id));
         self.reacting_to = if prev == target { None } else { target };
@@ -1909,6 +1937,7 @@ impl DesktopApp {
         add: bool,
         cx: &mut Context<Self>,
     ) {
+        self.clear_pending_delete();
         if self.reacting_to == Some((chat_id, message_id)) {
             self.reacting_to = None;
             self.remeasure_message_row(chat_id, message_id);
@@ -1924,6 +1953,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn pin_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1941,6 +1971,7 @@ impl DesktopApp {
         preview: String,
         cx: &mut Context<Self>,
     ) {
+        self.clear_pending_delete();
         self.editing_msg = None;
         self.reply_to = Some((message_id, sender, preview));
         self.active_input = InputTarget::Composer;
@@ -1948,6 +1979,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn start_edit(&mut self, message_id: i64, text: String, cx: &mut Context<Self>) {
+        self.clear_pending_delete();
         self.reply_to = None;
         self.editing_msg = Some((message_id, text.clone()));
         self.composer_input = text;
@@ -2105,6 +2137,9 @@ impl DesktopApp {
     }
 
     pub(crate) fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.rich_text_cache.clear();
+        }
         self.theme_mode = mode;
         self.prefs.amoled_black_theme = mode == ThemeMode::Amoled;
         self.sync_preferences(cx);
@@ -2148,6 +2183,11 @@ impl DesktopApp {
         if let Some(client) = &self.client {
             client.update_preferences(self.prefs.clone());
         }
+        if let Some(path) = prefs_file_path() {
+            if let Err(err) = save_stored_prefs(&path, self.theme_mode, &self.prefs) {
+                eprintln!("miligram-desktop: failed to save {}: {err}", path.display());
+            }
+        }
         cx.notify();
     }
 
@@ -2163,6 +2203,13 @@ impl DesktopApp {
             match self.auth_state {
                 AuthState::WaitPhoneNumber | AuthState::WaitOtherDeviceConfirmation { .. }
                     if !self.qr_login_preferred =>
+                {
+                    &mut self.phone_input
+                }
+                AuthState::WaitCode { .. }
+                | AuthState::WaitPassword { .. }
+                | AuthState::WaitRegistration
+                    if self.editing_phone =>
                 {
                     &mut self.phone_input
                 }
@@ -2243,6 +2290,11 @@ impl DesktopApp {
         let cmd = ks.modifiers.control || ks.modifiers.platform;
 
         if ks.key == "escape" {
+            if self.editing_phone {
+                self.editing_phone = false;
+                cx.notify();
+                return;
+            }
             if let Some((rc, rm)) = self.reacting_to.take() {
                 self.remeasure_message_row(rc, rm);
             } else if let Some((dc, dm)) = self.pending_delete.take() {
@@ -2620,6 +2672,71 @@ fn paste_text(text: &str, multiline: bool) -> String {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredPrefs {
+    theme_mode: ThemeMode,
+    #[serde(default = "default_preferences")]
+    prefs: UserPreferences,
+}
+
+fn default_theme_and_prefs() -> (ThemeMode, UserPreferences) {
+    let prefs = default_preferences();
+    let theme_mode = if prefs.amoled_black_theme {
+        ThemeMode::Amoled
+    } else {
+        ThemeMode::Dark
+    };
+    (theme_mode, prefs)
+}
+
+fn prefs_file_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("miligram").join("prefs.json"))
+}
+
+fn load_stored_prefs(path: &Path) -> (ThemeMode, UserPreferences) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("miligram-desktop: failed to read {}: {err}", path.display());
+            }
+            return default_theme_and_prefs();
+        }
+    };
+    match serde_json::from_str::<StoredPrefs>(&raw) {
+        Ok(mut stored) => {
+            stored.prefs.amoled_black_theme = stored.theme_mode == ThemeMode::Amoled;
+            (stored.theme_mode, stored.prefs)
+        }
+        Err(err) => {
+            eprintln!("miligram-desktop: ignoring invalid {}: {err}", path.display());
+            default_theme_and_prefs()
+        }
+    }
+}
+
+fn save_stored_prefs(
+    path: &Path,
+    theme_mode: ThemeMode,
+    prefs: &UserPreferences,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_string_pretty(&StoredPrefs {
+        theme_mode,
+        prefs: prefs.clone(),
+    })
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::write(path, payload)
+}
+
+// INVARIANT: Never change these paths without migrating existing sessions — changing
+// TDLib's `database_directory` logs users out across app updates.
 fn data_dirs_for_mode(use_test_dc: bool) -> (PathBuf, PathBuf) {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
@@ -2770,11 +2887,13 @@ mod tests {
 
     #[test]
     fn data_dirs_separate_test_and_prod_dc() {
-        let (test_db, _) = data_dirs_for_mode(true);
-        let (prod_db, _) = data_dirs_for_mode(false);
+        let (test_db, test_files) = data_dirs_for_mode(true);
+        let (prod_db, prod_files) = data_dirs_for_mode(false);
         assert_ne!(test_db, prod_db);
-        assert!(test_db.to_string_lossy().contains("test_dc"));
-        assert!(prod_db.to_string_lossy().contains("prod_dc"));
+        assert!(test_db.ends_with("miligram/test_dc/tdlib_db"));
+        assert!(test_files.ends_with("miligram/test_dc/tdlib_files"));
+        assert!(prod_db.ends_with("miligram/prod_dc/tdlib_db"));
+        assert!(prod_files.ends_with("miligram/prod_dc/tdlib_files"));
     }
 
     #[test]
@@ -2878,12 +2997,61 @@ mod tests {
             reactions: vec![],
             media_minithumbnail: None,
         };
-        let rows = build_message_rows(&[mk(1, 1_700_000_000), mk(2, 1_700_000_060), mk(3, 1_700_100_000)]);
+        let rows = build_message_rows(&[
+            Arc::new(mk(1, 1_700_000_000)),
+            Arc::new(mk(2, 1_700_000_060)),
+            Arc::new(mk(3, 1_700_100_000)),
+        ]);
         let sep_count = rows
             .iter()
             .filter(|r| matches!(r, MessageRow::DateSeparator(_)))
             .count();
         assert_eq!(sep_count, 2);
         assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn external_url_scheme_validation() {
+        use crate::theme::is_allowed_external_url;
+
+        assert!(is_allowed_external_url("https://t.me/miligram"));
+        assert!(is_allowed_external_url("http://example.com/path?q=1"));
+        assert!(is_allowed_external_url("HTTPS://EXAMPLE.COM"));
+        assert!(is_allowed_external_url("mailto:user@example.com"));
+        assert!(is_allowed_external_url("tg://resolve?domain=telegram"));
+
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("/etc/passwd"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("ftp://files.example.com/a"));
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url("   "));
+        assert!(!is_allowed_external_url("https://example.com\n--evil"));
+    }
+
+    #[test]
+    fn stored_prefs_round_trip_serialization() {
+        let mut prefs = default_preferences();
+        prefs.default_delete_for_everyone = !prefs.default_delete_for_everyone;
+        prefs.forward_without_sender = !prefs.forward_without_sender;
+        prefs.show_exact_timestamps = !prefs.show_exact_timestamps;
+        prefs.chat_sort_mode = ChatSortMode::PinnedThenUnread;
+        prefs.amoled_black_theme = false;
+
+        let path = std::env::temp_dir().join(format!(
+            "miligram-desktop-prefs-test-{}.json",
+            std::process::id()
+        ));
+        save_stored_prefs(&path, ThemeMode::Light, &prefs).expect("save prefs");
+        let (loaded_theme, loaded_prefs) = load_stored_prefs(&path);
+        assert_eq!(loaded_theme, ThemeMode::Light);
+        assert_eq!(loaded_prefs, prefs);
+
+        // Corrupt JSON falls back gracefully to defaults.
+        std::fs::write(&path, "{not valid json").expect("write corrupt");
+        let (fallback_theme, fallback_prefs) = load_stored_prefs(&path);
+        assert_eq!((fallback_theme, fallback_prefs), default_theme_and_prefs());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

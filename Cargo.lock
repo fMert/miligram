@@ -2980,6 +2980,8 @@ dependencies = [
  "gpui_platform",
  "miligram-core",
  "qrcode",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

@@ -1,7 +1,6 @@
 package org.miligram.app.push
 
 import android.app.Activity
-import android.content.Context
 import kotlinx.coroutines.launch
 import org.miligram.app.MiligramSession
 import org.miligram.app.NotificationMode
@@ -70,9 +69,6 @@ class MiligramPushService : PushService() {
     }
 
     companion object {
-        fun hasDistributor(context: Context): Boolean =
-            UnifiedPush.getDistributors(context).isNotEmpty()
-
         /**
          * Selects UnifiedPush when any distributor is installed; otherwise automatically
          * starts [MiligramSyncService] as the FOSS fallback notification transport.

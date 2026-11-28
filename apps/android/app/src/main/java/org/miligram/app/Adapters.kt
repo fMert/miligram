@@ -113,6 +113,19 @@ internal fun fitMediaBox(width: Int, height: Int, maxW: Int, maxH: Int): Pair<In
     return (width * scale).roundToInt().coerceIn(64, maxW) to (height * scale).roundToInt().coerceIn(64, maxH)
 }
 
+/**
+ * Asymmetric bubble radii (`GradientDrawable.cornerRadii` order: TL, TR, BR, BL):
+ * [big] on outer corners, [small] on the directional bottom corner and any grouped top corner.
+ */
+internal fun bubbleCornerRadii(onRight: Boolean, groupedWithPrev: Boolean, big: Float, small: Float): FloatArray {
+    val topSide = if (groupedWithPrev) small else big
+    return if (onRight) {
+        floatArrayOf(big, big, topSide, topSide, small, small, big, big)
+    } else {
+        floatArrayOf(topSide, topSide, big, big, big, big, small, small)
+    }
+}
+
 private val bareUrlRegex = Regex("https?://[^\\s\\p{Z}<>\"']+")
 
 /** Char ranges of bare http(s) URLs, trailing punctuation trimmed (mirrors core `append_bare_url_spans`). */
@@ -290,6 +303,94 @@ private fun unreadBadge(ctx: Context, px: (Int) -> Int) = TextView(ctx).apply {
     background = roundedRect(0, px(Ui.R_PILL).toFloat())
 }
 
+/** Shared row layout for chat list and forum topic list. */
+internal class ListRowHolder(
+    root: View,
+    val avatarInitials: TextView,
+    val avatarImg: ImageView?,
+    val title: TextView,
+    val preview: TextView,
+    val time: TextView,
+    val unread: TextView,
+) : RecyclerView.ViewHolder(root)
+
+private fun createListRow(parent: ViewGroup, withAvatarImage: Boolean): ListRowHolder {
+    val ctx = parent.context
+    val d = ctx.resources.displayMetrics.density
+    fun px(v: Int) = (v * d).roundToInt()
+
+    val row = LinearLayout(ctx).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(px(Ui.GUTTER), px(Ui.M), px(Ui.GUTTER), px(Ui.M))
+        layoutParams = RecyclerView.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        foreground = rippleForeground()
+    }
+
+    val avatarSize = px(LIST_AVATAR_DP)
+    val avatarInitials = TextView(ctx).apply {
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        typeface = Typeface.DEFAULT_BOLD
+        background = circleDrawable(0)
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    val avatarImg = if (withAvatarImage) {
+        val avatarBox = FrameLayout(ctx)
+        val img = ImageView(ctx).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        avatarBox.addView(avatarInitials, FrameLayout.LayoutParams(avatarSize, avatarSize))
+        avatarBox.addView(img, FrameLayout.LayoutParams(avatarSize, avatarSize))
+        row.addView(
+            avatarBox,
+            LinearLayout.LayoutParams(avatarSize, avatarSize).apply { marginEnd = px(Ui.M) },
+        )
+        img
+    } else {
+        row.addView(
+            avatarInitials,
+            LinearLayout.LayoutParams(avatarSize, avatarSize).apply { marginEnd = px(Ui.M) },
+        )
+        null
+    }
+
+    val leftCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+    val title = TextView(ctx).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        typeface = Typeface.DEFAULT_BOLD
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    val preview = TextView(ctx).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    leftCol.addView(title)
+    leftCol.addView(preview)
+    row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+    val rightCol = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.END
+        setPadding(px(Ui.S), 0, 0, 0)
+    }
+    val time = TextView(ctx).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f) }
+    val unread = unreadBadge(ctx, ::px)
+    rightCol.addView(time)
+    rightCol.addView(unread)
+    row.addView(rightCol)
+
+    return ListRowHolder(row, avatarInitials, avatarImg, title, preview, time, unread)
+}
+
 internal class ChatListAdapter(
     private val paletteProvider: () -> ThemePalette,
     private val exactTimestampProvider: () -> Boolean,
@@ -297,7 +398,7 @@ internal class ChatListAdapter(
     private val onRequestDownload: (Int) -> Unit,
     private val onClick: (ChatSummary) -> Unit,
     private val onLongClick: (ChatSummary) -> Unit,
-) : RecyclerView.Adapter<ChatListAdapter.Holder>() {
+) : RecyclerView.Adapter<ListRowHolder>() {
 
     private var items: List<ChatSummary> = emptyList()
 
@@ -307,85 +408,24 @@ internal class ChatListAdapter(
         dispatchDiff(old, chats, { a, b -> a.id == b.id })
     }
 
-    fun hasFileId(fileId: Int): Boolean = items.any { it.avatarFileId == fileId }
+    fun notifyFileUpdated(fileId: Int) {
+        items.forEachIndexed { i, chat ->
+            if (chat.avatarFileId == fileId) notifyItemChanged(i)
+        }
+    }
 
     fun hasChatId(chatId: Long): Boolean = items.any { it.id == chatId }
 
     override fun getItemCount(): Int = items.size
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
-        val ctx = parent.context
-        val d = ctx.resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ListRowHolder =
+        createListRow(parent, withAvatarImage = true)
 
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(Ui.GUTTER), px(Ui.M), px(Ui.GUTTER), px(Ui.M))
-            layoutParams = RecyclerView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            foreground = rippleForeground()
-        }
-
-        val avatarSize = px(LIST_AVATAR_DP)
-        val avatarBox = FrameLayout(ctx)
-        val avatarInitials = TextView(ctx).apply {
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = circleDrawable(0)
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        val avatarImg = ImageView(ctx).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            visibility = View.GONE
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        avatarBox.addView(avatarInitials, FrameLayout.LayoutParams(avatarSize, avatarSize))
-        avatarBox.addView(avatarImg, FrameLayout.LayoutParams(avatarSize, avatarSize))
-        row.addView(
-            avatarBox,
-            LinearLayout.LayoutParams(avatarSize, avatarSize).apply { marginEnd = px(Ui.M) },
-        )
-
-        val leftCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        val title = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val preview = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        leftCol.addView(title)
-        leftCol.addView(preview)
-        row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        val rightCol = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            setPadding(px(Ui.S), 0, 0, 0)
-        }
-        val time = TextView(ctx).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f) }
-        val unread = unreadBadge(ctx, ::px)
-        rightCol.addView(time)
-        rightCol.addView(unread)
-        row.addView(rightCol)
-
-        return Holder(row, avatarInitials, avatarImg, title, preview, time, unread)
-    }
-
-    override fun onBindViewHolder(holder: Holder, position: Int) {
+    override fun onBindViewHolder(holder: ListRowHolder, position: Int) {
         val chat = items[position]
         val p = paletteProvider()
         val ctx = holder.itemView.context
-        val avatarPx = (LIST_AVATAR_DP * ctx.resources.displayMetrics.density).toInt()
+        val avatarPx = (LIST_AVATAR_DP * ctx.resources.displayMetrics.density).roundToInt()
 
         holder.itemView.tintRipple(p)
         holder.avatarInitials.text = MiligramLogic.initials(chat.title)
@@ -395,8 +435,9 @@ internal class ChatListAdapter(
         if (avatarPath == null && chat.avatarFileId != null) {
             onRequestDownload(chat.avatarFileId!!)
         }
-        ImageCache.loadInto(holder.avatarImg, avatarPath, avatarPx, circular = true) { ok ->
-            holder.avatarImg.visibility = if (ok) View.VISIBLE else View.GONE
+        val avatarImg = holder.avatarImg!!
+        ImageCache.loadInto(avatarImg, avatarPath, avatarPx, circular = true) { ok ->
+            avatarImg.visibility = if (ok) View.VISIBLE else View.GONE
             holder.avatarInitials.visibility = if (ok) View.INVISIBLE else View.VISIBLE
         }
 
@@ -433,23 +474,13 @@ internal class ChatListAdapter(
             true
         }
     }
-
-    class Holder(
-        root: View,
-        val avatarInitials: TextView,
-        val avatarImg: ImageView,
-        val title: TextView,
-        val preview: TextView,
-        val time: TextView,
-        val unread: TextView,
-    ) : RecyclerView.ViewHolder(root)
 }
 
 internal class ForumTopicListAdapter(
     private val paletteProvider: () -> ThemePalette,
     private val exactTimestampProvider: () -> Boolean,
     private val onClick: (ForumTopicSummary) -> Unit,
-) : RecyclerView.Adapter<ForumTopicListAdapter.Holder>() {
+) : RecyclerView.Adapter<ListRowHolder>() {
 
     private var items: List<ForumTopicSummary> = emptyList()
 
@@ -461,64 +492,10 @@ internal class ForumTopicListAdapter(
 
     override fun getItemCount(): Int = items.size
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
-        val ctx = parent.context
-        val d = ctx.resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ListRowHolder =
+        createListRow(parent, withAvatarImage = false)
 
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(Ui.GUTTER), px(Ui.M), px(Ui.GUTTER), px(Ui.M))
-            layoutParams = RecyclerView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            foreground = rippleForeground()
-        }
-
-        val iconSize = px(LIST_AVATAR_DP)
-        val icon = TextView(ctx).apply {
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = circleDrawable(0)
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        row.addView(icon, LinearLayout.LayoutParams(iconSize, iconSize).apply { marginEnd = px(Ui.M) })
-
-        val leftCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        val title = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val preview = TextView(ctx).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        leftCol.addView(title)
-        leftCol.addView(preview)
-        row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        val rightCol = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            setPadding(px(Ui.S), 0, 0, 0)
-        }
-        val time = TextView(ctx).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f) }
-        val unread = unreadBadge(ctx, ::px)
-        rightCol.addView(time)
-        rightCol.addView(unread)
-        row.addView(rightCol)
-
-        return Holder(row, icon, title, preview, time, unread)
-    }
-
-    override fun onBindViewHolder(holder: Holder, position: Int) {
+    override fun onBindViewHolder(holder: ListRowHolder, position: Int) {
         val topic = items[position]
         val p = paletteProvider()
 
@@ -528,8 +505,8 @@ internal class ForumTopicListAdapter(
         } else {
             MiligramLogic.avatarColor(topic.forumTopicId.toLong())
         }
-        holder.icon.tintBg(iconColor)
-        holder.icon.text = when {
+        holder.avatarInitials.tintBg(iconColor)
+        holder.avatarInitials.text = when {
             topic.isGeneral -> "#"
             topic.isClosed -> "🔒"
             else -> MiligramLogic.initials(topic.name)
@@ -558,15 +535,6 @@ internal class ForumTopicListAdapter(
 
         holder.itemView.setOnClickListener { onClick(topic) }
     }
-
-    class Holder(
-        root: View,
-        val icon: TextView,
-        val title: TextView,
-        val preview: TextView,
-        val time: TextView,
-        val unread: TextView,
-    ) : RecyclerView.ViewHolder(root)
 }
 
 internal class MessageListAdapter(
@@ -600,6 +568,27 @@ internal class MessageListAdapter(
     // ~40px TDLib inline previews (~6KB each decoded), keyed by (chatId, messageId).
     private val miniCache = LruCache<Pair<Long, Long>, Bitmap>(128)
 
+    private var cachedRadiiDensity = -1f
+    private var cachedRadii: Array<FloatArray>? = null
+
+    private fun bubbleRadii(onRight: Boolean, groupedWithPrev: Boolean, density: Float): FloatArray {
+        val table = cachedRadii?.takeIf { cachedRadiiDensity == density } ?: arrayOf(
+            bubbleCornerRadii(false, false, Ui.R_LG * density, Ui.R_XS * density),
+            bubbleCornerRadii(false, true, Ui.R_LG * density, Ui.R_XS * density),
+            bubbleCornerRadii(true, false, Ui.R_LG * density, Ui.R_XS * density),
+            bubbleCornerRadii(true, true, Ui.R_LG * density, Ui.R_XS * density),
+        ).also {
+            cachedRadiiDensity = density
+            cachedRadii = it
+        }
+        return table[(if (onRight) 2 else 0) + (if (groupedWithPrev) 1 else 0)]
+    }
+
+    fun clearCaches() {
+        bodyCache.evictAll()
+        miniCache.evictAll()
+    }
+
     private fun minithumbnail(msg: MessageItem): Bitmap? {
         val bytes = msg.mediaMinithumbnail ?: return null
         val key = msg.chatId to msg.id
@@ -619,14 +608,11 @@ internal class MessageListAdapter(
         )
     }
 
-    /** Diff applies synchronously, so [onCommitted] runs right away; kept for callers wanting a commit hook. */
-    fun submit(messages: List<MessageItem>, onCommitted: Runnable?) {
-        submit(messages)
-        onCommitted?.run()
+    fun notifyFileUpdated(fileId: Int) {
+        items.forEachIndexed { i, msg ->
+            if (msg.mediaFileId == fileId || msg.downloadFileId == fileId) notifyItemChanged(i)
+        }
     }
-
-    fun hasFileId(fileId: Int): Boolean =
-        items.any { it.mediaFileId == fileId || it.downloadFileId == fileId }
 
     override fun getItemCount(): Int = items.size
 
@@ -637,8 +623,8 @@ internal class MessageListAdapter(
         val ctx = parent.context
         val dm = ctx.resources.displayMetrics
         val d = dm.density
-        fun px(v: Int) = (v * d).toInt()
-        val maxBubbleTextWidth = (dm.widthPixels * 0.78f).toInt()
+        fun px(v: Int) = (v * d).roundToInt()
+        val maxBubbleTextWidth = (dm.widthPixels * 0.78f).roundToInt()
         fun wrap() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
 
         val container = LinearLayout(ctx).apply {
@@ -673,11 +659,13 @@ internal class MessageListAdapter(
             )
         }
 
+        val bubbleBg = roundedRect(0, Ui.R_LG * d)
+        val bubbleMask = roundedRect(Color.WHITE, Ui.R_LG * d)
         val bubble = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(px(Ui.M), px(Ui.S), px(Ui.M), px(Ui.S))
-            background = roundedRect(0, Ui.R_LG * d)
-            foreground = rippleForeground(roundedRect(Color.WHITE, Ui.R_LG * d))
+            background = bubbleBg
+            foreground = rippleForeground(bubbleMask)
             // Children (body/media) consume their own touches; mirror their pressed state so the bubble ripples.
             setAddStatesFromChildren(true)
         }
@@ -693,7 +681,7 @@ internal class MessageListAdapter(
             maxWidth = maxBubbleTextWidth
             setPadding(px(Ui.S), px(Ui.XS), px(Ui.S), px(Ui.XS))
             visibility = View.GONE
-            background = roundedRect(0, Ui.R_SM * d)
+            background = roundedRect(0, Ui.R_XS * d)
         }
         val radiusPx = Ui.R_SM * d
         val mediaImage = ImageView(ctx).apply {
@@ -735,7 +723,21 @@ internal class MessageListAdapter(
         row.addView(bubble, wrap())
         container.addView(row)
 
-        return Holder(container, dateHeader, row, bubble, sender, replyBar, mediaImage, mediaButton, body, reactionsRow, meta)
+        return Holder(
+            container,
+            dateHeader,
+            row,
+            bubble,
+            bubbleBg,
+            bubbleMask,
+            sender,
+            replyBar,
+            mediaImage,
+            mediaButton,
+            body,
+            reactionsRow,
+            meta,
+        )
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
@@ -743,7 +745,7 @@ internal class MessageListAdapter(
         val p = paletteProvider()
         val ctx = holder.itemView.context
         val d = ctx.resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
+        fun px(v: Int) = (v * d).roundToInt()
 
         val prev = items.getOrNull(position - 1)
         val newDay = msg.timestamp > 0L &&
@@ -757,13 +759,17 @@ internal class MessageListAdapter(
             holder.dateHeader.visibility = View.GONE
         }
 
-        holder.row.gravity = if (msg.isOutgoing) Gravity.END else Gravity.START
-        holder.bubble.tintBg(if (msg.isOutgoing) p.bubbleOut else p.bubbleIn)
-        holder.bubble.tintRipple(p)
-
         val sameSenderAsPrev = prev != null && !newDay && !prev.isOutgoing && prev.senderName == msg.senderName
         // Tight gap inside a same-sender run, wider on sender change; the date header brings its own margin.
         val grouped = prev != null && !newDay && prev.isOutgoing == msg.isOutgoing && prev.senderName == msg.senderName
+        val onRight = msg.isOutgoing xor (holder.row.layoutDirection == View.LAYOUT_DIRECTION_RTL)
+        val radii = bubbleRadii(onRight, grouped, d)
+
+        holder.row.gravity = if (msg.isOutgoing) Gravity.END else Gravity.START
+        holder.bubbleBg.cornerRadii = radii
+        holder.bubbleMask.cornerRadii = radii
+        holder.bubbleBg.setColor(if (msg.isOutgoing) p.bubbleOut else p.bubbleIn)
+        holder.bubble.tintRipple(p)
         val rowTop = when {
             newDay -> 0
             grouped -> px(Ui.XS) / 2
@@ -824,18 +830,23 @@ internal class MessageListAdapter(
         // Reuse chip views; only add/remove when the count changes.
         while (row.childCount > n) row.removeViewAt(row.childCount - 1)
         while (row.childCount < n) {
+            val pillRadius = px(Ui.R_PILL).toFloat()
             row.addView(
                 TextView(row.context).apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(px(Ui.S), px(Ui.XS), px(Ui.S), px(Ui.XS))
-                    background = roundedRect(0, px(Ui.R_PILL).toFloat())
+                    setPadding(px(8), px(6), px(8), px(6))
+                    background = roundedRect(0, pillRadius)
+                    foreground = rippleForeground(roundedRect(Color.WHITE, pillRadius))
                 },
             )
         }
         msg.reactions.forEachIndexed { i, r ->
             val chip = row.getChildAt(i) as TextView
-            chip.text = "${r.emoji} ${r.count}"
+            val label = "${r.emoji} ${r.count}"
+            chip.text = label
+            chip.contentDescription = if (r.isChosen) "$label, selected" else label
             chip.tintBg(if (r.isChosen) p.accent else p.surface)
+            chip.tintRipple(p)
             chip.setTextColor(if (r.isChosen) p.accentText else p.textPrimary)
             chip.setOnClickListener { onReactionClick(msg, r) }
         }
@@ -970,6 +981,8 @@ internal class MessageListAdapter(
         val dateHeader: TextView,
         val row: LinearLayout,
         val bubble: LinearLayout,
+        val bubbleBg: GradientDrawable,
+        val bubbleMask: GradientDrawable,
         val sender: TextView,
         val replyBar: TextView,
         val mediaImage: ImageView,

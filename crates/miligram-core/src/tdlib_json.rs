@@ -40,6 +40,21 @@ pub fn build_set_log_verbosity_level(level: i32) -> Value {
     json!({ "@type": "setLogVerbosityLevel", "new_verbosity_level": level })
 }
 
+pub fn build_set_option_integer(name: &str, value: i64) -> Value {
+    json!({
+        "@type": "setOption",
+        "name": name,
+        "value": { "@type": "optionValueInteger", "value": value },
+    })
+}
+
+pub fn build_get_scope_notification_settings(scope_type: &str) -> Value {
+    json!({
+        "@type": "getScopeNotificationSettings",
+        "scope": { "@type": scope_type },
+    })
+}
+
 pub fn build_set_tdlib_parameters(config: &ClientConfig) -> Value {
     let key_b64 = if config.database_encryption_key.is_empty() {
         String::new()
@@ -1460,7 +1475,7 @@ pub fn parse_message(obj: &Value) -> Option<MessageItem> {
     })
 }
 
-fn parse_sender_label(sender_id: Option<&Value>, is_outgoing: bool) -> String {
+pub fn parse_sender_label(sender_id: Option<&Value>, is_outgoing: bool) -> String {
     if is_outgoing {
         return "You".to_string();
     }
@@ -1538,6 +1553,30 @@ pub fn parse_chat_mute(settings: Option<&Value>) -> (bool, bool) {
         .unwrap_or(0)
         > 0;
     (use_default, muted)
+}
+
+/// Short notification body from TDLib `PushMessageContent`; empty string means hidden preview.
+pub fn parse_push_content_preview(content: Option<&Value>) -> String {
+    let Some(c) = content else {
+        return String::new();
+    };
+    match c.get("@type").and_then(Value::as_str).unwrap_or("") {
+        "pushMessageContentHidden" => String::new(),
+        "pushMessageContentText" => c
+            .get("text")
+            .and_then(Value::as_str)
+            .map(single_line_preview)
+            .unwrap_or_default(),
+        "pushMessageContentPhoto" => "Photo".to_string(),
+        "pushMessageContentVideo" => "Video".to_string(),
+        "pushMessageContentAnimation" => "GIF".to_string(),
+        "pushMessageContentVoiceNote" => "Voice message".to_string(),
+        "pushMessageContentVideoNote" => "Video message".to_string(),
+        "pushMessageContentAudio" => "Audio".to_string(),
+        "pushMessageContentDocument" => "File".to_string(),
+        "pushMessageContentSticker" => "Sticker".to_string(),
+        _ => String::new(),
+    }
 }
 
 pub fn parse_draft_text(draft: Option<&Value>) -> Option<String> {

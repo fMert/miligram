@@ -22,7 +22,7 @@ import kotlin.math.min
 object ImageCache {
     private val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 6L)
         .toInt()
-        .coerceIn(4 * 1024, 64 * 1024)
+        .coerceIn(4 * 1024, 24 * 1024)
 
     private val decodeDispatcher = Dispatchers.IO.limitedParallelism(4)
 
@@ -78,6 +78,10 @@ object ImageCache {
     }
 
     private fun ImageView.setPlaceholder(bm: Bitmap?) = if (bm != null) setImageBitmap(bm) else setImageDrawable(null)
+
+    fun clear() {
+        cache.evictAll()
+    }
 
     fun evictPath(path: String) {
         val prefix = "$path|"

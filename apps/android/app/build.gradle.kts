@@ -62,7 +62,12 @@ android {
             buildConfigField("boolean", "USE_TEST_DC", "$debugUseTestDc")
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             buildConfigField("boolean", "USE_TEST_DC", "false")
         }
         // Release code (non-debuggable: no CheckJNI, fully AOT/JIT-optimized ART) signed with the

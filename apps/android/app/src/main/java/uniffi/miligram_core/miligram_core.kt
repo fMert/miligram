@@ -4975,6 +4975,26 @@ sealed class CoreEvent {
         companion object
     }
     
+    data class NotificationReceived(
+        val `chatId`: kotlin.Long, 
+        val `title`: kotlin.String, 
+        val `body`: kotlin.String) : CoreEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class NotificationCleared(
+        val `chatId`: kotlin.Long) : CoreEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -5029,6 +5049,14 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 )
             11 -> CoreEvent.PushRegistered(
                 FfiConverterString.read(buf),
+                )
+            12 -> CoreEvent.NotificationReceived(
+                FfiConverterLong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            13 -> CoreEvent.NotificationCleared(
+                FfiConverterLong.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -5118,6 +5146,22 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
                 + FfiConverterString.allocationSize(value.`receiverId`)
             )
         }
+        is CoreEvent.NotificationReceived -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterLong.allocationSize(value.`chatId`)
+                + FfiConverterString.allocationSize(value.`title`)
+                + FfiConverterString.allocationSize(value.`body`)
+            )
+        }
+        is CoreEvent.NotificationCleared -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterLong.allocationSize(value.`chatId`)
+            )
+        }
     }
 
     override fun write(value: CoreEvent, buf: ByteBuffer) {
@@ -5181,6 +5225,18 @@ public object FfiConverterTypeCoreEvent : FfiConverterRustBuffer<CoreEvent>{
             is CoreEvent.PushRegistered -> {
                 buf.putInt(11)
                 FfiConverterString.write(value.`receiverId`, buf)
+                Unit
+            }
+            is CoreEvent.NotificationReceived -> {
+                buf.putInt(12)
+                FfiConverterLong.write(value.`chatId`, buf)
+                FfiConverterString.write(value.`title`, buf)
+                FfiConverterString.write(value.`body`, buf)
+                Unit
+            }
+            is CoreEvent.NotificationCleared -> {
+                buf.putInt(13)
+                FfiConverterLong.write(value.`chatId`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

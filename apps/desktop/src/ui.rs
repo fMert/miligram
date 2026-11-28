@@ -4,11 +4,12 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
-    App, ClickEvent, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle,
-    InteractiveText, MouseButton, ObjectFit, SharedString, StrikethroughStyle, StyledText,
-    UnderlineStyle, Window, div, img, list, prelude::*, px, relative, rgb, rgba, uniform_list,
+    App, ClickEvent, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText,
+    MouseButton, ObjectFit, SharedString, Stateful, StrikethroughStyle, StyledText, UnderlineStyle,
+    Window, div, img, list, prelude::*, px, rgb, rgba, uniform_list,
 };
 use miligram_core::{
     AuthState, ChatKind, ChatSummary, FormattedSpan, MediaKind, MessageDeliveryState, MessageItem,
@@ -16,14 +17,26 @@ use miligram_core::{
     render_rich_text,
 };
 
-use crate::theme::{Palette, ThemeMode, is_gpui_image_path, open_external, render_avatar, ui};
+use crate::theme::{
+    Palette, ThemeMode, is_gpui_image_path, open_external_url, open_local_file, render_avatar, ui,
+};
 use crate::{
-    ChatTab, DesktopApp, InputTarget, LoginField, MessageRow, Overlay, connection_label,
-    sort_mode_label,
+    ChatTab, DesktopApp, InputTarget, LoginField, MessageRow, Overlay, ScrollTarget,
+    connection_label, sort_mode_label,
 };
 
 const PICKER_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🔥", "👏", "🎉"];
 const EMOJI_FONT: &str = "Noto Color Emoji";
+const RICH_TEXT_CACHE_CAP: usize = 256;
+
+pub(crate) type RichTextCacheKey = (i64, i64, usize, bool, ThemeMode);
+
+pub(crate) struct CachedRichText {
+    pub plain_text: String,
+    pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub link_ranges: Vec<Range<usize>>,
+    pub link_urls: Vec<String>,
+}
 
 fn media_kind_label(kind: MediaKind) -> &'static str {
     match kind {
@@ -167,15 +180,293 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+// ---- Reusable Controls ----
+
+fn primary_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .h(px(ui::CONTROL_H))
+        .px_4()
+        .rounded(px(ui::R_SM))
+        .bg(Palette::c(p.accent))
+        .hover(|s| s.opacity(0.9))
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(Palette::c(p.accent_fg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label.into())
+}
+
+fn secondary_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .h(px(ui::CONTROL_H))
+        .px_3()
+        .rounded(px(ui::R_SM))
+        .bg(Palette::c(if active {
+            p.surface_active
+        } else {
+            p.surface
+        }))
+        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
+        .border_1()
+        .border_color(Palette::c(if active { p.accent } else { p.border }))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(Palette::c(p.text))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label.into())
+}
+
+fn danger_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .h(px(ui::CONTROL_H))
+        .px_4()
+        .rounded(px(ui::R_SM))
+        .bg(Palette::c(p.surface))
+        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
+        .border_1()
+        .border_color(Palette::c(p.danger))
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(Palette::c(p.danger))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label.into())
+}
+
+fn icon_button(
+    id: impl Into<SharedString>,
+    glyph: &'static str,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .w(px(ui::CONTROL_H))
+        .h(px(ui::CONTROL_H))
+        .flex_shrink_0()
+        .rounded(px(ui::R_SM))
+        .bg(Palette::c(p.surface))
+        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
+        .border_1()
+        .border_color(Palette::c(p.border))
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(Palette::c(p.text))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(glyph)
+}
+
+fn scrollbar_thumb((top, h): (f32, f32), right_px: f32, width_px: f32, p: Palette) -> Div {
+    div()
+        .absolute()
+        .right(px(right_px))
+        .top(px(top))
+        .w(px(width_px))
+        .h(px(h))
+        .rounded_full()
+        .bg(Palette::c(p.border))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_list_row(
+    id: SharedString,
+    is_selected: bool,
+    avatar: Div,
+    title: String,
+    tags: &[&'static str],
+    timestamp: String,
+    unread_count: u32,
+    unread_muted: bool,
+    preview_text: String,
+    preview_color: u32,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut meta_right = div().flex().items_center().gap_2().flex_shrink_0();
+    for &tag in tags {
+        meta_right = meta_right.child(
+            div()
+                .px_1()
+                .rounded(px(ui::R_XS))
+                .bg(Palette::c(p.surface))
+                .text_xs()
+                .text_color(Palette::c(p.muted))
+                .child(tag),
+        );
+    }
+    meta_right = meta_right.child(div().text_xs().text_color(Palette::c(p.muted)).child(timestamp));
+
+    if unread_count > 0 {
+        meta_right = meta_right.child(
+            div()
+                .min_w_5()
+                .px_1()
+                .flex()
+                .justify_center()
+                .rounded_full()
+                .bg(Palette::c(if unread_muted { p.border } else { p.accent }))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(Palette::c(if unread_muted { p.text } else { p.accent_fg }))
+                .child(unread_count.to_string()),
+        );
+    }
+
+    let hover_bg = if is_selected {
+        p.surface_active
+    } else {
+        p.surface_hover
+    };
+
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w_full()
+        .px_3()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::c(p.border))
+        .bg(Palette::c(if is_selected {
+            p.surface_active
+        } else {
+            p.sidebar
+        }))
+        .hover(move |s| s.bg(Palette::c(hover_bg)))
+        .cursor_pointer()
+        .on_click(on_click)
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(avatar)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::c(p.text))
+                                .child(title),
+                        )
+                        .child(meta_right),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(Palette::c(preview_color))
+                        .child(preview_text),
+                ),
+        )
+}
+
+fn msg_action_chip(
+    id: SharedString,
+    label: &'static str,
+    color: u32,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_1()
+        .py(px(2.0))
+        .rounded(px(ui::R_XS))
+        .hover(move |s| s.bg(Palette::c(p.surface_hover)).text_color(Palette::c(p.text)))
+        .text_xs()
+        .text_color(Palette::c(color))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
 impl DesktopApp {
+    fn cached_rich_text(&mut self, msg: &MessageItem, p: Palette) -> Arc<CachedRichText> {
+        let key: RichTextCacheKey = (
+            msg.chat_id,
+            msg.id,
+            msg.text.len(),
+            msg.is_edited,
+            self.theme_mode,
+        );
+        if let Some(hit) = self.rich_text_cache.get(&key) {
+            return Arc::clone(hit);
+        }
+        if self.rich_text_cache.len() >= RICH_TEXT_CACHE_CAP {
+            self.rich_text_cache.clear();
+        }
+        let rendered = render_rich_text(msg.text.clone(), msg.entities.clone());
+        let (highlights, link_ranges, link_urls) =
+            build_styled_runs(&rendered.plain_text, &rendered.spans, p);
+        let entry = Arc::new(CachedRichText {
+            plain_text: rendered.plain_text,
+            highlights,
+            link_ranges,
+            link_urls,
+        });
+        self.rich_text_cache.insert(key, Arc::clone(&entry));
+        entry
+    }
+
     pub(crate) fn render_login(&mut self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let in_setup = self.is_in_setup();
         let active_field = self.login_field;
 
         let mut card = div()
-            .w(px(460.0))
+            .w_full()
+            .max_w(px(460.0))
+            .mx_4()
             .p_6()
-            .rounded_xl()
+            .rounded(px(ui::R_MD))
             .bg(Palette::c(p.sidebar))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -194,23 +485,13 @@ impl DesktopApp {
                             .text_color(Palette::c(p.text))
                             .child("Miligram"),
                     )
-                    .child(
-                        div()
-                            .id("amoled-login-toggle")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.surface))
-                            .border_1()
-                            .border_color(Palette::c(p.border))
-                            .text_xs()
-                            .text_color(Palette::c(p.muted))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.cycle_theme(cx)),
-                            )
-                            .child(self.theme_mode.label()),
-                    ),
+                    .child(secondary_button(
+                        "amoled-login-toggle",
+                        self.theme_mode.label(),
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| this.cycle_theme(cx)),
+                    )),
             )
             .child(
                 div()
@@ -224,7 +505,7 @@ impl DesktopApp {
                 div()
                     .px_3()
                     .py_2()
-                    .rounded_xl()
+                    .rounded(px(ui::R_SM))
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(p.danger))
@@ -274,10 +555,12 @@ impl DesktopApp {
                 .child(
                     div()
                         .id("login-test-dc")
+                        .min_h(px(ui::CONTROL_H))
                         .px_3()
                         .py_2()
-                        .rounded_xl()
+                        .rounded(px(ui::R_SM))
                         .bg(Palette::c(p.surface))
+                        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                         .border_1()
                         .border_color(Palette::c(if active_field == LoginField::UseTestDc {
                             p.accent
@@ -288,13 +571,11 @@ impl DesktopApp {
                         .justify_between()
                         .items_center()
                         .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.login_field = LoginField::UseTestDc;
-                                this.use_test_dc = !this.use_test_dc;
-                                cx.notify();
-                            }),
-                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.login_field = LoginField::UseTestDc;
+                            this.use_test_dc = !this.use_test_dc;
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .text_sm()
@@ -316,24 +597,12 @@ impl DesktopApp {
                                 .child(if self.use_test_dc { "ON" } else { "OFF" }),
                         ),
                 )
-                .child(
-                    div()
-                        .id("login-connect-btn")
-                        .px_3()
-                        .py_1()
-                        .rounded_xl()
-                        .bg(Palette::c(p.accent))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
-                        .flex()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.connect(cx)),
-                        )
-                        .child("Connect (Enter)"),
-                )
+                .child(primary_button(
+                    "login-connect-btn",
+                    "Connect (Enter)",
+                    p,
+                    cx.listener(|this, _, _, cx| this.connect(cx)),
+                ))
                 .child(
                     div()
                         .text_xs()
@@ -382,7 +651,7 @@ impl DesktopApp {
                     .py_2()
                     .flex()
                     .justify_center()
-                    .child(div().p_4().rounded_xl().bg(rgb(0xffffff)).child(grid))
+                    .child(div().p_4().rounded(px(ui::R_SM)).bg(rgb(0xffffff)).child(grid))
             } else {
                 div()
                     .w_full()
@@ -395,71 +664,79 @@ impl DesktopApp {
             };
 
             card = card.child(qr_box).child(
-                div()
-                    .id("switch-to-phone-btn")
-                    .px_3()
-                    .py_1()
-                    .rounded_xl()
-                    .bg(Palette::c(p.surface))
-                    .border_1()
-                    .border_color(Palette::c(p.border))
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Palette::c(p.accent))
-                    .flex()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.switch_to_phone_login(cx)),
-                    )
-                    .child("Log in by phone number (Ctrl+P)"),
+                secondary_button(
+                    "switch-to-phone-btn",
+                    "Log in by phone number (Ctrl+P)",
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| this.switch_to_phone_login(cx)),
+                )
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Palette::c(p.accent)),
             );
         } else {
             let can_switch_to_qr = matches!(
                 self.auth_state,
                 AuthState::WaitPhoneNumber | AuthState::WaitOtherDeviceConfirmation { .. }
             );
-            let (title, hint, display_val, show_submit) = match &self.auth_state {
-                AuthState::WaitPhoneNumber | AuthState::WaitOtherDeviceConfirmation { .. } => (
-                    "Phone Number",
-                    "Enter your Telegram phone number with country code (e.g. +15551234567)"
+            let can_change_phone = matches!(
+                self.auth_state,
+                AuthState::WaitCode { .. }
+                    | AuthState::WaitPassword { .. }
+                    | AuthState::WaitRegistration
+            );
+            let (title, hint, display_val, show_submit) = if can_change_phone && self.editing_phone {
+                (
+                    "Change Phone Number",
+                    "Enter the correct Telegram phone number with country code (e.g. +905551234567)"
                         .to_string(),
-                    self.field_display(&self.phone_input, "+15551234567", false, true),
+                    self.field_display(&self.phone_input, "+905551234567", false, true),
                     true,
-                ),
-                AuthState::WaitCode { code_info } => (
-                    "Authentication Code",
-                    format!("Enter the code sent by Telegram ({code_info})"),
-                    self.field_display(&self.code_input, "12345", false, true),
-                    true,
-                ),
-                AuthState::WaitPassword { password_hint } => (
-                    "2FA Cloud Password",
-                    if password_hint.is_empty() {
-                        "Enter your two-step verification password".to_string()
-                    } else {
-                        format!("Password hint: {password_hint}")
-                    },
-                    self.field_display(&self.password_input, "Enter 2FA password", true, true),
-                    true,
-                ),
-                AuthState::WaitRegistration => (
-                    "Registration Required",
-                    "This phone number is not registered. Complete registration in an official Telegram app first."
-                        .to_string(),
-                    StyledText::new(""),
-                    false,
-                ),
-                other => (
-                    "Connecting to TDLib",
-                    format!(
-                        "State: {} ({})",
-                        other.as_label(),
-                        connection_label(&self.connection_state)
+                )
+            } else {
+                match &self.auth_state {
+                    AuthState::WaitPhoneNumber | AuthState::WaitOtherDeviceConfirmation { .. } => (
+                        "Phone Number",
+                        "Enter your Telegram phone number with country code (e.g. +15551234567)"
+                            .to_string(),
+                        self.field_display(&self.phone_input, "+15551234567", false, true),
+                        true,
                     ),
-                    StyledText::new(""),
-                    false,
-                ),
+                    AuthState::WaitCode { code_info } => (
+                        "Authentication Code",
+                        format!("Enter the code sent by Telegram ({code_info})"),
+                        self.field_display(&self.code_input, "12345", false, true),
+                        true,
+                    ),
+                    AuthState::WaitPassword { password_hint } => (
+                        "2FA Cloud Password",
+                        if password_hint.is_empty() {
+                            "Enter your two-step verification password".to_string()
+                        } else {
+                            format!("Password hint: {password_hint}")
+                        },
+                        self.field_display(&self.password_input, "Enter 2FA password", true, true),
+                        true,
+                    ),
+                    AuthState::WaitRegistration => (
+                        "Registration Required",
+                        "This phone number is not registered. Complete registration in an official Telegram app first."
+                            .to_string(),
+                        StyledText::new(""),
+                        false,
+                    ),
+                    other => (
+                        "Connecting to TDLib",
+                        format!(
+                            "State: {} ({})",
+                            other.as_label(),
+                            connection_label(&self.connection_state)
+                        ),
+                        StyledText::new(""),
+                        false,
+                    ),
+                }
             };
 
             card = card
@@ -476,60 +753,61 @@ impl DesktopApp {
                 card = card
                     .child(
                         div()
+                            .h(px(ui::CONTROL_H))
                             .px_3()
-                            .py_2()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.accent))
+                            .flex()
+                            .items_center()
                             .text_sm()
                             .text_color(Palette::c(p.text))
                             .child(display_val),
                     )
-                    .child(
-                        div()
-                            .id("auth-submit-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.accent))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .flex()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.submit_auth_step(cx)),
-                            )
-                            .child(if self.busy {
-                                "Submitting..."
-                            } else {
-                                "Submit (Enter)"
-                            }),
-                    );
+                    .child(primary_button(
+                        "auth-submit-btn",
+                        if self.busy {
+                            "Submitting..."
+                        } else {
+                            "Submit (Enter)"
+                        },
+                        p,
+                        cx.listener(|this, _, _, cx| this.submit_auth_step(cx)),
+                    ));
+            }
+
+            if can_change_phone {
+                card = card.child(
+                    secondary_button(
+                        "change-phone-btn",
+                        if self.editing_phone {
+                            "Cancel (Esc)"
+                        } else {
+                            "Change phone number"
+                        },
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| this.toggle_edit_phone(cx)),
+                    )
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::c(p.accent)),
+                );
             }
 
             if can_switch_to_qr {
                 card = card.child(
-                    div()
-                        .id("switch-to-qr-btn")
-                        .px_3()
-                        .py_1()
-                        .rounded_xl()
-                        .bg(Palette::c(p.surface))
-                        .border_1()
-                        .border_color(Palette::c(p.border))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Palette::c(p.accent))
-                        .flex()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.switch_to_qr_login(cx)),
-                        )
-                        .child("Log in by QR code (Ctrl+Q)"),
+                    secondary_button(
+                        "switch-to-qr-btn",
+                        "Log in by QR code (Ctrl+Q)",
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| this.switch_to_qr_login(cx)),
+                    )
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::c(p.accent)),
                 );
             }
         }
@@ -560,12 +838,14 @@ impl DesktopApp {
             .child(
                 div()
                     .id(id)
+                    .h(px(ui::CONTROL_H))
                     .px_3()
-                    .py_2()
-                    .rounded_xl()
+                    .rounded(px(ui::R_SM))
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(if focused { p.accent } else { p.border }))
+                    .flex()
+                    .items_center()
                     .text_sm()
                     .text_color(Palette::c(p.text))
                     .cursor_text()
@@ -585,6 +865,8 @@ impl DesktopApp {
         // Narrow windows: shrink the sidebar and float the info panel over the chat.
         let sidebar_w = (viewport_w * 0.3).clamp(240.0, 320.0);
         let narrow = viewport_w < 900.0;
+        let pane_w = (viewport_w - sidebar_w - if show_info && !narrow { 300.0 } else { 0.0 })
+            .max(320.0);
 
         let mut base = div()
             .relative()
@@ -593,7 +875,7 @@ impl DesktopApp {
             .flex()
             .flex_row()
             .child(self.render_sidebar(p, sidebar_w, cx))
-            .child(self.render_chat_pane(selected_chat.as_ref(), p, cx));
+            .child(self.render_chat_pane(selected_chat.as_ref(), pane_w, p, cx));
 
         if show_info {
             if let Some(chat) = selected_chat.as_ref() {
@@ -635,7 +917,7 @@ impl DesktopApp {
             self.displayed_chats().len()
         };
 
-        // Top bar: hamburger menu + search input
+        // Top bar: hamburger menu + search input (aligned at 36px height)
         let search_focused = self.active_input == InputTarget::GlobalSearch;
         let search_display = self.field_display(
             &self.global_search_input,
@@ -649,9 +931,9 @@ impl DesktopApp {
             .id("global-search-box")
             .flex_1()
             .min_w_0()
+            .h(px(ui::CONTROL_H))
             .px_3()
-            .py_2()
-            .rounded_xl()
+            .rounded(px(ui::R_SM))
             .bg(Palette::c(p.surface))
             .border_1()
             .border_color(Palette::c(if search_focused { p.accent } else { p.border }))
@@ -661,10 +943,7 @@ impl DesktopApp {
             .gap_1()
             .cursor_text()
             .on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.active_input = InputTarget::GlobalSearch;
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.focus_input(InputTarget::GlobalSearch, cx)),
             )
             .child(
                 div()
@@ -681,15 +960,15 @@ impl DesktopApp {
                 div()
                     .id("clear-global-search")
                     .px_1()
+                    .rounded(px(ui::R_XS))
+                    .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                     .text_xs()
                     .text_color(Palette::c(p.muted))
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_global_search(cx);
-                        }),
-                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.clear_global_search(cx);
+                    }))
                     .child("×"),
             );
         }
@@ -712,24 +991,25 @@ impl DesktopApp {
                 div()
                     .id(SharedString::from(format!("folder-tab-{idx}")))
                     .px_3()
-                    .py_2()
+                    .py_1()
                     .rounded_full()
                     .bg(Palette::c(if is_active { p.accent } else { p.surface }))
+                    .hover(move |s| {
+                        if is_active {
+                            s.opacity(0.9)
+                        } else {
+                            s.bg(Palette::c(p.surface_hover))
+                        }
+                    })
                     .text_xs()
                     .font_weight(if is_active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if is_active {
-                        rgb(0xffffff)
-                    } else {
-                        Palette::c(p.muted)
-                    })
+                    .text_color(Palette::c(if is_active { p.accent_fg } else { p.muted }))
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)))
                     .child(label),
             );
         }
@@ -775,17 +1055,8 @@ impl DesktopApp {
             .flex_1()
             .min_h_0()
             .child(chat_content)
-            .when_some(chat_thumb, |el, (top, h)| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(2.0))
-                        .top(px(top))
-                        .w(px(5.0))
-                        .h(px(h))
-                        .rounded_full()
-                        .bg(Palette::c(p.border)),
-                )
+            .when_some(chat_thumb, |el, thumb| {
+                el.child(scrollbar_thumb(thumb, 2.0, 5.0, p))
             });
 
         div()
@@ -812,24 +1083,12 @@ impl DesktopApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("open-drawer-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_xl()
-                                    .bg(Palette::c(p.surface))
-                                    .border_1()
-                                    .border_color(Palette::c(p.border))
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(Palette::c(p.text))
-                                    .cursor_pointer()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.open_drawer(cx)),
-                                    )
-                                    .child("☰"),
-                            )
+                            .child(icon_button(
+                                "open-drawer-btn",
+                                "☰",
+                                p,
+                                cx.listener(|this, _, _, cx| this.open_drawer(cx)),
+                            ))
                             .child(search_bar),
                     )
                     .child(
@@ -846,6 +1105,9 @@ impl DesktopApp {
                             .child(
                                 div()
                                     .id("refresh-chats-btn")
+                                    .px_1()
+                                    .rounded(px(ui::R_XS))
+                                    .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                                     .text_xs()
                                     .text_color(Palette::c(p.accent))
                                     .cursor_pointer()
@@ -881,111 +1143,37 @@ impl DesktopApp {
             (chat.last_message_preview.clone(), p.muted)
         };
 
-        let mut meta_right = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .child(div().text_xs().text_color(Palette::c(p.muted)).child(ts));
-
+        let mut tags: Vec<&'static str> = Vec::new();
+        if chat.is_pinned {
+            tags.push("Pin");
+        }
         if chat.is_muted {
-            meta_right = meta_right.child(
-                div()
-                    .text_xs()
-                    .text_color(Palette::c(p.muted))
-                    .child("🔇"),
-            );
+            tags.push("Muted");
         }
+        let title = if chat.is_forum {
+            format!("# {}", chat.title)
+        } else {
+            chat.title.clone()
+        };
 
-        if chat.unread_count > 0 {
-            meta_right = meta_right.child(
-                div()
-                    .min_w_5()
-                    .px_1()
-                    .flex()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(Palette::c(if chat.is_muted { p.border } else { p.accent }))
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if chat.is_muted {
-                        Palette::c(p.text)
-                    } else {
-                        rgb(0xffffff)
-                    })
-                    .child(chat.unread_count.to_string()),
-            );
-        }
-
-        let top_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Palette::c(p.text))
-                    .child(match (chat.is_pinned, chat.is_forum) {
-                        (true, true) => format!("📌 # {}", chat.title),
-                        (true, false) => format!("📌 {}", chat.title),
-                        (false, true) => format!("# {}", chat.title),
-                        (false, false) => chat.title.clone(),
-                    }),
-            )
-            .child(meta_right);
-
-        div()
-            .id(SharedString::from(format!("chat-{chat_id}")))
-            .flex_shrink_0()
-            .w_full()
-            .px_3()
-            .py_3()
-            .border_b_1()
-            .border_color(Palette::c(p.border))
-            .bg(Palette::c(if is_selected {
-                p.surface_active
-            } else {
-                p.sidebar
-            }))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.select_chat(chat_id, cx)))
-            .on_scroll(cx.listener(|this, event, window, cx| {
-                cx.stop_propagation();
-                this.handle_chat_scroll(event, window, cx);
-            }))
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(render_avatar(
-                chat.avatar_path.as_deref(),
-                &chat.title,
-                chat.id,
-                48.0,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(top_row)
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(Palette::c(preview_color))
-                            .child(preview_text),
-                    ),
-            )
-            .into_any_element()
+        sidebar_list_row(
+            SharedString::from(format!("chat-{chat_id}")),
+            is_selected,
+            render_avatar(chat.avatar_path.as_deref(), &chat.title, chat.id, 48.0),
+            title,
+            &tags,
+            ts,
+            chat.unread_count,
+            chat.is_muted,
+            preview_text,
+            preview_color,
+            p,
+            cx.listener(move |this, _, _, cx| this.select_chat(chat_id, cx)),
+        )
+        .on_scroll(cx.listener(|this, event, window, cx| {
+            this.handle_scroll(ScrollTarget::Chats, event, window, cx);
+        }))
+        .into_any_element()
     }
 
     fn render_forum_topics_sidebar(
@@ -1005,8 +1193,7 @@ impl DesktopApp {
             .w_full()
             .min_h_full()
             .on_scroll(cx.listener(|this, event, window, cx| {
-                cx.stop_propagation();
-                this.handle_topic_scroll(event, window, cx);
+                this.handle_scroll(ScrollTarget::Topics, event, window, cx);
             }))
             .flex()
             .flex_col();
@@ -1024,120 +1211,61 @@ impl DesktopApp {
                 let tid = topic.forum_topic_id;
                 let is_selected = self.active_topic_id == Some(tid);
                 let ts = format_timestamp(topic.last_message_timestamp, exact_ts);
-                let badge_color = if topic.icon_color != 0 {
-                    topic.icon_color as u32 & 0x00ff_ffff
-                } else {
+                let use_accent_fallback = topic.icon_color == 0;
+                let badge_color = if use_accent_fallback {
                     p.accent
+                } else {
+                    topic.icon_color as u32 & 0x00ff_ffff
+                };
+                let badge_fg = if use_accent_fallback {
+                    Palette::c(p.accent_fg)
+                } else {
+                    rgb(0xffffff)
                 };
                 let preview = if topic.last_message_preview.is_empty() {
                     "(no messages)".to_string()
                 } else {
                     topic.last_message_preview.clone()
                 };
-                let title_label = match (topic.is_pinned, topic.is_closed) {
-                    (true, true) => format!("📌 🔒 {}", topic.name),
-                    (true, false) => format!("📌 {}", topic.name),
-                    (false, true) => format!("🔒 {}", topic.name),
-                    (false, false) => topic.name.clone(),
-                };
 
-                let mut right_meta = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(div().text_xs().text_color(Palette::c(p.muted)).child(ts));
-
-                if topic.unread_count > 0 {
-                    right_meta = right_meta.child(
-                        div()
-                            .min_w_5()
-                            .px_1()
-                            .flex()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(Palette::c(p.accent))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
-                            .child(topic.unread_count.to_string()),
-                    );
+                let mut tags: Vec<&'static str> = Vec::new();
+                if topic.is_pinned {
+                    tags.push("Pin");
+                }
+                if topic.is_closed {
+                    tags.push("Closed");
                 }
 
-                topic_content = topic_content.child(
-                    div()
-                        .id(SharedString::from(format!("forum-topic-{forum_chat_id}-{tid}")))
-                        .flex_shrink_0()
-                        .w_full()
-                        .px_3()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(Palette::c(p.border))
-                        .bg(Palette::c(if is_selected {
-                            p.surface_active
-                        } else {
-                            p.sidebar
-                        }))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.select_forum_topic(forum_chat_id, tid, cx);
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(48.0))
-                                .h(px(48.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(Palette::c(badge_color))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xffffff))
-                                .child("#"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::c(p.text))
-                                                .child(title_label),
-                                        )
-                                        .child(right_meta),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(Palette::c(p.muted))
-                                        .child(preview),
-                                ),
-                        ),
-                );
+                let avatar = div()
+                    .w(px(48.0))
+                    .h(px(48.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(Palette::c(badge_color))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(badge_fg)
+                    .child("#");
+
+                topic_content = topic_content.child(sidebar_list_row(
+                    SharedString::from(format!("forum-topic-{forum_chat_id}-{tid}")),
+                    is_selected,
+                    avatar,
+                    topic.name.clone(),
+                    &tags,
+                    ts,
+                    topic.unread_count,
+                    false,
+                    preview,
+                    p.muted,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_forum_topic(forum_chat_id, tid, cx);
+                    }),
+                ));
             }
         }
 
@@ -1154,17 +1282,8 @@ impl DesktopApp {
                     .overflow_y_scroll()
                     .child(topic_content),
             )
-            .when_some(topic_thumb, |el, (top, h)| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(2.0))
-                        .top(px(top))
-                        .w(px(5.0))
-                        .h(px(h))
-                        .rounded_full()
-                        .bg(Palette::c(p.border)),
-                )
+            .when_some(topic_thumb, |el, thumb| {
+                el.child(scrollbar_thumb(thumb, 2.0, 5.0, p))
             });
 
         div()
@@ -1186,24 +1305,12 @@ impl DesktopApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .id("exit-forum-topics-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.surface))
-                            .border_1()
-                            .border_color(Palette::c(p.border))
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(Palette::c(p.text))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.exit_forum_topics(cx)),
-                            )
-                            .child("←"),
-                    )
+                    .child(icon_button(
+                        "exit-forum-topics-btn",
+                        "←",
+                        p,
+                        cx.listener(|this, _, _, cx| this.exit_forum_topics(cx)),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -1232,11 +1339,15 @@ impl DesktopApp {
     fn render_chat_pane(
         &mut self,
         selected_chat: Option<&ChatSummary>,
+        pane_w: f32,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected_chat_id = self.selected_chat_id;
         let exact_ts = self.prefs.show_exact_timestamps;
+        let is_direct_chat = selected_chat
+            .is_some_and(|c| matches!(c.kind, ChatKind::Private { .. } | ChatKind::Secret { .. }));
+        let bubble_max_w = (pane_w * 0.72).min(620.0).max(220.0);
 
         // Chat header
         let header_left = if let Some(chat) = selected_chat {
@@ -1306,56 +1417,20 @@ impl DesktopApp {
         let mut header_actions = div().flex().items_center().gap_2().flex_shrink_0();
         if selected_chat_id.is_some() {
             header_actions = header_actions
-                .child(
-                    div()
-                        .id("toggle-chat-search-btn")
-                        .px_3()
-                        .py_1()
-                        .rounded_xl()
-                        .bg(Palette::c(if self.chat_search_open {
-                            p.surface_active
-                        } else {
-                            p.surface
-                        }))
-                        .border_1()
-                        .border_color(Palette::c(if self.chat_search_open {
-                            p.accent
-                        } else {
-                            p.border
-                        }))
-                        .text_xs()
-                        .text_color(Palette::c(p.text))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.toggle_chat_search(cx)),
-                        )
-                        .child("🔍 Search"),
-                )
-                .child(
-                    div()
-                        .id("toggle-chat-info-btn")
-                        .px_3()
-                        .py_1()
-                        .rounded_xl()
-                        .bg(Palette::c(if self.chat_info_open {
-                            p.surface_active
-                        } else {
-                            p.surface
-                        }))
-                        .border_1()
-                        .border_color(Palette::c(if self.chat_info_open {
-                            p.accent
-                        } else {
-                            p.border
-                        }))
-                        .text_xs()
-                        .text_color(Palette::c(p.text))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.toggle_chat_info(cx)),
-                        )
-                        .child("Info"),
-                );
+                .child(secondary_button(
+                    "toggle-chat-search-btn",
+                    "Search",
+                    self.chat_search_open,
+                    p,
+                    cx.listener(|this, _, _, cx| this.toggle_chat_search(cx)),
+                ))
+                .child(secondary_button(
+                    "toggle-chat-info-btn",
+                    "Info",
+                    self.chat_info_open,
+                    p,
+                    cx.listener(|this, _, _, cx| this.toggle_chat_info(cx)),
+                ));
         }
 
         let mut pane = div()
@@ -1388,7 +1463,7 @@ impl DesktopApp {
                     .my_2()
                     .px_3()
                     .py_2()
-                    .rounded_xl()
+                    .rounded(px(ui::R_SM))
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(p.danger))
@@ -1407,21 +1482,21 @@ impl DesktopApp {
                         div()
                             .id("dismiss-err-btn")
                             .px_1()
+                            .rounded(px(ui::R_XS))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .text_xs()
                             .text_color(Palette::c(p.muted))
                             .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.error_banner = None;
-                                    cx.notify();
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error_banner = None;
+                                cx.notify();
+                            }))
                             .child("×"),
                     ),
             );
         }
 
-        // Optional inline in-chat search bar
+        // Optional inline in-chat search bar (aligned at 36px height)
         if self.chat_search_open && selected_chat_id.is_some() {
             let focused = self.active_input == InputTarget::ChatSearch;
             let query_display = self.field_display(
@@ -1450,12 +1525,14 @@ impl DesktopApp {
                         div()
                             .id("chat-search-input")
                             .flex_1()
+                            .h(px(ui::CONTROL_H))
                             .px_3()
-                            .py_2()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(if focused { p.accent } else { p.border }))
+                            .flex()
+                            .items_center()
                             .text_xs()
                             .text_color(Palette::c(if self.chat_search_input.is_empty() {
                                 p.muted
@@ -1463,12 +1540,9 @@ impl DesktopApp {
                                 p.text
                             }))
                             .cursor_text()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_input = InputTarget::ChatSearch;
-                                    cx.notify();
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.focus_input(InputTarget::ChatSearch, cx)
+                            }))
                             .child(query_display),
                     )
                     .when(!result_summary.is_empty(), |d| {
@@ -1479,21 +1553,12 @@ impl DesktopApp {
                                 .child(result_summary),
                         )
                     })
-                    .child(
-                        div()
-                            .id("chat-search-close")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.surface))
-                            .text_xs()
-                            .text_color(Palette::c(p.muted))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.close_chat_search(cx)),
-                            )
-                            .child("×"),
-                    ),
+                    .child(icon_button(
+                        "chat-search-close",
+                        "×",
+                        p,
+                        cx.listener(|this, _, _, cx| this.close_chat_search(cx)),
+                    )),
             );
         }
 
@@ -1524,6 +1589,21 @@ impl DesktopApp {
                     let Some(row) = this.msg_rows.get(ix) else {
                         return div().into_any_element();
                     };
+
+                    let prev = ix.checked_sub(1).and_then(|i| this.msg_rows.get(i));
+                    let same_as_prev = matches!(
+                        (row, prev),
+                        (MessageRow::Message(m), Some(MessageRow::Message(pm)))
+                            if pm.is_outgoing == m.is_outgoing && pm.sender_name == m.sender_name
+                    );
+                    // Tight 2px inside a same-sender run, 8px on sender change; date pills carry their own margin.
+                    let top = match (row, prev) {
+                        (MessageRow::DateSeparator(_), _)
+                        | (_, Some(MessageRow::DateSeparator(_))) => px(0.0),
+                        _ if same_as_prev => px(2.0),
+                        _ => px(8.0),
+                    };
+
                     let inner = match row {
                         MessageRow::DateSeparator(date_label) => div()
                             .w_full()
@@ -1541,34 +1621,27 @@ impl DesktopApp {
                                     .child(date_label.clone()),
                             )
                             .into_any_element(),
-                        MessageRow::Message(msg) => this
-                            .render_message_bubble(
-                                msg,
+                        MessageRow::Message(msg) => {
+                            let msg = Arc::clone(msg);
+                            this.render_message_bubble(
+                                &msg,
+                                is_direct_chat,
+                                same_as_prev,
+                                bubble_max_w,
                                 exact_ts,
-                                this.pending_delete,
-                                this.reacting_to,
                                 p,
                                 cx,
                             )
-                            .into_any_element(),
-                    };
-                    // Android rhythm: 2px inside a same-sender run, S on sender change; date pills carry their own margin.
-                    let prev = ix.checked_sub(1).and_then(|i| this.msg_rows.get(i));
-                    let top = match (row, prev) {
-                        (MessageRow::DateSeparator(_), _) | (_, Some(MessageRow::DateSeparator(_))) => px(0.0),
-                        (MessageRow::Message(m), Some(MessageRow::Message(pm)))
-                            if pm.is_outgoing == m.is_outgoing && pm.sender_name == m.sender_name =>
-                        {
-                            px(2.0)
+                            .into_any_element()
                         }
-                        _ => px(8.0),
                     };
+
                     div()
                         .w_full()
                         .px_3()
                         .pt(top)
                         .on_scroll(cx.listener(|this, event, window, cx| {
-                            this.handle_msg_list_scroll(event, window, cx);
+                            this.handle_scroll(ScrollTarget::Messages, event, window, cx);
                         }))
                         .child(inner)
                         .into_any_element()
@@ -1582,45 +1655,57 @@ impl DesktopApp {
                 .min_h_0()
                 .py_2()
                 .child(virtual_list)
-                .when_some(msg_thumb, |el, (top, h)| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .right(px(3.0))
-                            .top(px(top))
-                            .w(px(6.0))
-                            .h(px(h))
-                            .rounded_full()
-                            .bg(Palette::c(p.border)),
-                    )
+                .when_some(msg_thumb, |el, thumb| {
+                    el.child(scrollbar_thumb(thumb, 3.0, 6.0, p))
                 })
         };
 
         pane.child(msg_list).child(self.render_composer(p, cx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_message_bubble(
-        &self,
+        &mut self,
         msg: &MessageItem,
+        is_direct_chat: bool,
+        same_as_prev: bool,
+        bubble_max_w: f32,
         exact_ts: bool,
-        pending_del: Option<(i64, i64)>,
-        reacting_to: Option<(i64, i64)>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let chat_id = msg.chat_id;
         let msg_id = msg.id;
         let ts = format_timestamp(msg.timestamp, exact_ts);
-        let is_confirming_del = pending_del == Some((chat_id, msg_id));
-        let is_reacting = reacting_to == Some((chat_id, msg_id));
+        let is_confirming_del = self.pending_delete == Some((chat_id, msg_id));
+        let is_reacting = self.reacting_to == Some((chat_id, msg_id));
+        let show_sender = !is_direct_chat && !msg.is_outgoing && !same_as_prev;
+        let is_amoled = self.theme_mode == ThemeMode::Amoled;
 
-        let mut meta = div().flex().items_center().gap_2();
+        // Asymmetric grouped bubble corners: 18px outer, 6px on directional bottom & adjoining group edges.
+        let (tl, tr, bl, br) = if msg.is_outgoing {
+            (
+                ui::R_LG,
+                if same_as_prev { ui::R_XS } else { ui::R_LG },
+                ui::R_LG,
+                ui::R_XS,
+            )
+        } else {
+            (
+                if same_as_prev { ui::R_XS } else { ui::R_LG },
+                ui::R_LG,
+                ui::R_XS,
+                ui::R_LG,
+            )
+        };
+
+        let mut meta = div().flex().items_center().justify_end().gap_2();
         if msg.is_edited {
             meta = meta.child(
                 div()
                     .text_xs()
                     .text_color(Palette::c(p.muted))
-                    .child("(edited)"),
+                    .child("edited"),
             );
         }
         meta = meta.child(div().text_xs().text_color(Palette::c(p.muted)).child(ts));
@@ -1642,35 +1727,32 @@ impl DesktopApp {
         }
 
         let mut bubble = div()
-            .max_w(relative(0.75))
+            .max_w(px(bubble_max_w))
             .px_3()
             .py_2()
-            .rounded(px(ui::R_LG))
+            .rounded_tl(px(tl))
+            .rounded_tr(px(tr))
+            .rounded_bl(px(bl))
+            .rounded_br(px(br))
             .bg(Palette::c(if msg.is_outgoing {
                 p.bubble_out
             } else {
                 p.surface
             }))
-            .border_1()
-            .border_color(Palette::c(p.border))
+            .when(is_amoled, |d| d.border_1().border_color(Palette::c(p.border)))
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
+            .gap_1();
+
+        if show_sender {
+            bubble = bubble.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::c(p.accent))
-                            .child(msg.sender_name.clone()),
-                    )
-                    .child(meta),
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::c(p.accent))
+                    .child(msg.sender_name.clone()),
             );
+        }
 
         // Reply quote bar
         if let Some(reply) = msg.reply_preview.as_deref().filter(|r| !r.is_empty()) {
@@ -1678,7 +1760,7 @@ impl DesktopApp {
                 div()
                     .px_2()
                     .py_1()
-                    .rounded_lg()
+                    .rounded(px(ui::R_SM))
                     .bg(Palette::c(p.sidebar))
                     .border_l_2()
                     .border_color(Palette::c(p.accent))
@@ -1693,20 +1775,20 @@ impl DesktopApp {
             bubble = bubble.child(self.render_media_block(msg, p, cx));
         }
 
-        // Rich Markdown + TDLib entity text with inline clickable links
+        // Cached rich Markdown + TDLib entity text with inline clickable links
         if !msg.text.trim().is_empty() {
-            let rendered = render_rich_text(msg.text.clone(), msg.entities.clone());
-            let (highlights, link_ranges, link_urls) =
-                build_styled_runs(&rendered.plain_text, &rendered.spans, p);
-            let styled = StyledText::new(rendered.plain_text).with_highlights(highlights);
-            let text_el = if !link_ranges.is_empty() {
+            let cached = self.cached_rich_text(msg, p);
+            let styled = StyledText::new(cached.plain_text.clone())
+                .with_highlights(cached.highlights.clone());
+            let text_el = if !cached.link_ranges.is_empty() {
+                let link_urls = cached.link_urls.clone();
                 InteractiveText::new(
                     SharedString::from(format!("msg-txt-{chat_id}-{msg_id}")),
                     styled,
                 )
-                .on_click(link_ranges, move |ix, _, _| {
+                .on_click(cached.link_ranges.clone(), move |ix, _, _| {
                     if let Some(u) = link_urls.get(ix) {
-                        open_external(u);
+                        open_external_url(u);
                     }
                 })
                 .into_any_element()
@@ -1721,7 +1803,7 @@ impl DesktopApp {
             );
         }
 
-        // Existing reactions only (color emoji + normal count, never permanent monochrome icons)
+        // Existing reactions (color emoji + count)
         if msg_id > 0 && !msg.reactions.is_empty() {
             let mut react_row = div().flex().flex_wrap().items_center().gap_1().pt_1();
             for (r_idx, reaction) in msg.reactions.iter().enumerate() {
@@ -1736,8 +1818,9 @@ impl DesktopApp {
                         .bg(Palette::c(if reaction.is_chosen {
                             p.surface_active
                         } else {
-                            p.surface
+                            p.sidebar
                         }))
+                        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                         .border_1()
                         .border_color(Palette::c(if reaction.is_chosen {
                             p.accent
@@ -1748,11 +1831,9 @@ impl DesktopApp {
                         .items_center()
                         .gap_1()
                         .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.toggle_reaction(chat_id, msg_id, emoji.clone(), add, cx);
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_reaction(chat_id, msg_id, emoji.clone(), add, cx);
+                        }))
                         .child(
                             div()
                                 .font_family(EMOJI_FONT)
@@ -1785,7 +1866,6 @@ impl DesktopApp {
                 .flex()
                 .items_center()
                 .gap_1()
-                .pt_1()
                 .px_2()
                 .py_1()
                 .rounded_full()
@@ -1809,28 +1889,29 @@ impl DesktopApp {
                         } else {
                             p.sidebar
                         }))
+                        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                         .font_family(EMOJI_FONT)
                         .text_sm()
                         .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.toggle_reaction(
-                                    chat_id,
-                                    msg_id,
-                                    emoji_owned.clone(),
-                                    !already_chosen,
-                                    cx,
-                                );
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_reaction(
+                                chat_id,
+                                msg_id,
+                                emoji_owned.clone(),
+                                !already_chosen,
+                                cx,
+                            );
+                        }))
                         .child(*emoji),
                 );
             }
             bubble = bubble.child(picker);
         }
 
-        // Message actions bar
-        if msg_id > 0 {
+        bubble = bubble.child(meta);
+
+        let row_group = SharedString::from(format!("msg-row-{chat_id}-{msg_id}"));
+        let actions_bar = (msg_id > 0).then(|| {
             let reply_sender = msg.sender_name.clone();
             let reply_snippet = if msg.text.trim().is_empty() {
                 msg.media_file_name
@@ -1841,131 +1922,124 @@ impl DesktopApp {
                 truncate_str(&msg.text, 60)
             };
             let edit_text = msg.text.clone();
+            let keep_visible = is_reacting || is_confirming_del;
 
             let mut actions = div()
+                .px_2()
+                .py_1()
+                .rounded(px(ui::R_SM))
+                .bg(Palette::c(p.sidebar))
+                .border_1()
+                .border_color(Palette::c(p.border))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
-                .pt_1()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("reply-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(p.muted))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.start_reply(
-                                    msg_id,
-                                    reply_sender.clone(),
-                                    reply_snippet.clone(),
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child("Reply"),
-                );
+                .gap_1()
+                .when(!keep_visible, |d| {
+                    d.invisible().group_hover(row_group.clone(), |s| s.visible())
+                })
+                .child(msg_action_chip(
+                    SharedString::from(format!("reply-{chat_id}-{msg_id}")),
+                    "Reply",
+                    p.muted,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.start_reply(
+                            msg_id,
+                            reply_sender.clone(),
+                            reply_snippet.clone(),
+                            cx,
+                        );
+                    }),
+                ));
 
             if !msg.text.trim().is_empty() {
                 let copy_text = msg.text.clone();
-                actions = actions.child(
-                    div()
-                        .id(SharedString::from(format!("copy-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(p.muted))
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        })
-                        .child("Copy"),
-                );
+                actions = actions.child(msg_action_chip(
+                    SharedString::from(format!("copy-{chat_id}-{msg_id}")),
+                    "Copy",
+                    p.muted,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.copy_message_text(copy_text.clone(), cx);
+                    }),
+                ));
             }
 
             if msg.is_outgoing && !msg.text.trim().is_empty() {
-                actions = actions.child(
-                    div()
-                        .id(SharedString::from(format!("edit-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(p.muted))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.start_edit(msg_id, edit_text.clone(), cx);
-                            }),
-                        )
-                        .child("Edit"),
-                );
+                actions = actions.child(msg_action_chip(
+                    SharedString::from(format!("edit-{chat_id}-{msg_id}")),
+                    "Edit",
+                    p.muted,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.start_edit(msg_id, edit_text.clone(), cx);
+                    }),
+                ));
             }
 
             actions = actions
-                .child(
-                    div()
-                        .id(SharedString::from(format!("fwd-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(p.muted))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_forward_picker(chat_id, msg_id, cx);
-                            }),
-                        )
-                        .child("Fwd"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("pin-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(p.muted))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.pin_message(chat_id, msg_id, cx);
-                            }),
-                        )
-                        .child("Pin"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("react-btn-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(if is_reacting { p.accent } else { p.muted }))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.toggle_reaction_picker(chat_id, msg_id, cx);
-                            }),
-                        )
-                        .child("React"),
-                );
+                .child(msg_action_chip(
+                    SharedString::from(format!("fwd-{chat_id}-{msg_id}")),
+                    "Fwd",
+                    p.muted,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_forward_picker(chat_id, msg_id, cx);
+                    }),
+                ))
+                .child(msg_action_chip(
+                    SharedString::from(format!("pin-{chat_id}-{msg_id}")),
+                    "Pin",
+                    p.muted,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.pin_message(chat_id, msg_id, cx);
+                    }),
+                ))
+                .child(msg_action_chip(
+                    SharedString::from(format!("react-btn-{chat_id}-{msg_id}")),
+                    "React",
+                    if is_reacting { p.accent } else { p.muted },
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_reaction_picker(chat_id, msg_id, cx);
+                    }),
+                ));
 
             // shortcut: Del shown on outgoing messages only (with two-click confirm); fetch TDLib getMessageProperties to allow group admins to delete others' messages.
             if msg.is_outgoing {
-                actions = actions.child(
-                    div()
-                        .id(SharedString::from(format!("del-{chat_id}-{msg_id}")))
-                        .text_xs()
-                        .text_color(Palette::c(p.danger))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.request_delete_message(chat_id, msg_id, cx);
-                            }),
-                        )
-                        .child(if is_confirming_del { "Confirm?" } else { "Del" }),
-                );
+                actions = actions.child(msg_action_chip(
+                    SharedString::from(format!("del-{chat_id}-{msg_id}")),
+                    if is_confirming_del { "Confirm?" } else { "Del" },
+                    p.danger,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.request_delete_message(chat_id, msg_id, cx);
+                    }),
+                ));
             }
 
-            bubble = bubble.child(actions);
-        }
+            actions
+        });
 
-        div()
+        let mut row = div()
+            .group(row_group)
             .flex_shrink_0()
             .w_full()
             .flex()
+            .items_end()
+            .gap_2()
             .justify_start()
-            .when(msg.is_outgoing, |d| d.justify_end())
-            .child(bubble)
+            .when(msg.is_outgoing, |d| d.justify_end());
+
+        if msg.is_outgoing {
+            row = row.when_some(actions_bar, |r, bar| r.child(bar)).child(bubble);
+        } else {
+            row = row.child(bubble).when_some(actions_bar, |r, bar| r.child(bar));
+        }
+
+        row
     }
 
     fn render_media_block(
@@ -2001,17 +2075,14 @@ impl DesktopApp {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .filter(|path| {
-                    path.is_file()
-                        && (msg.media_kind == MediaKind::Photo || is_gpui_image_path(path))
-                });
+                .filter(|path| msg.media_kind == MediaKind::Photo || is_gpui_image_path(path));
 
             let media_box = div()
                 .id(SharedString::from(format!("img-{}-{}", msg.chat_id, msg.id)))
                 .w(bw)
                 .h(bh)
                 .overflow_hidden()
-                .rounded_lg()
+                .rounded(px(ui::R_SM))
                 .bg(Palette::c(p.bg))
                 .flex()
                 .items_center()
@@ -2019,9 +2090,7 @@ impl DesktopApp {
 
             if let Some(path) = local_img {
                 let open_target = if is_playable {
-                    msg.download_path
-                        .clone()
-                        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+                    msg.download_path.clone().filter(|s| !s.is_empty())
                 } else {
                     Some(path.to_string_lossy().into_owned())
                 };
@@ -2036,15 +2105,13 @@ impl DesktopApp {
 
                 let box_el = media_box
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(target) = &open_target {
-                                open_external(target);
-                            } else if let Some(fid) = dl_fid_on_click {
-                                this.download_file(fid, cx);
-                            }
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(target) = &open_target {
+                            open_local_file(target);
+                        } else if let Some(fid) = dl_fid_on_click {
+                            this.download_file(fid, cx);
+                        }
+                    }))
                     .child(
                         img(path)
                             .w(bw)
@@ -2087,23 +2154,21 @@ impl DesktopApp {
                     .text_color(Palette::c(p.muted))
                     .child(label);
                 if let Some(fid) = placeholder_fid {
-                    ph = ph.cursor_pointer().on_click(
-                        cx.listener(move |this, _, _, cx| this.download_file(fid, cx)),
-                    );
+                    ph = ph
+                        .hover(move |s| s.bg(Palette::c(p.surface_hover)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.download_file(fid, cx)));
                 }
                 container = container.child(ph);
             }
 
             if is_playable {
-                let ready_dl = msg
-                    .download_path
-                    .clone()
-                    .filter(|s| !s.is_empty() && Path::new(s).is_file());
+                let ready_dl = msg.download_path.clone().filter(|s| !s.is_empty());
                 if let Some(dl_path) = ready_dl {
                     let pill_label = if size_label.is_empty() {
-                        "▶ Play".to_string()
+                        "Play".to_string()
                     } else {
-                        format!("▶ Play · {size_label}")
+                        format!("Play · {size_label}")
                     };
                     container = container.child(
                         div()
@@ -2111,15 +2176,17 @@ impl DesktopApp {
                             .self_start()
                             .px_3()
                             .py_1()
-                            .rounded_lg()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.sidebar))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .border_1()
                             .border_color(Palette::c(p.accent))
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(Palette::c(p.accent))
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
-                                open_external(&dl_path);
+                                open_local_file(&dl_path);
                             })
                             .child(pill_label),
                     );
@@ -2128,9 +2195,9 @@ impl DesktopApp {
                     let pill_label = if downloading {
                         "Downloading...".to_string()
                     } else if size_label.is_empty() {
-                        format!("▶ Download {kind_label}")
+                        format!("Download {kind_label}")
                     } else {
-                        format!("▶ Download {size_label}")
+                        format!("Download {size_label}")
                     };
                     container = container.child(
                         div()
@@ -2138,11 +2205,13 @@ impl DesktopApp {
                             .self_start()
                             .px_3()
                             .py_1()
-                            .rounded_lg()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.sidebar))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .border_1()
                             .border_color(Palette::c(p.border))
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(Palette::c(p.accent))
                             .cursor_pointer()
                             .on_click(
@@ -2160,12 +2229,8 @@ impl DesktopApp {
         let ready_path = msg
             .download_path
             .as_deref()
-            .filter(|s| !s.is_empty() && Path::new(s).is_file())
-            .or_else(|| {
-                msg.media_path
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && Path::new(s).is_file())
-            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| msg.media_path.as_deref().filter(|s| !s.is_empty()))
             .map(str::to_string);
         let dl_fid = msg.download_file_id.or(msg.media_file_id);
         let display_name = msg
@@ -2192,7 +2257,7 @@ impl DesktopApp {
             .id(SharedString::from(format!("file-{}-{}", msg.chat_id, msg.id)))
             .px_3()
             .py_2()
-            .rounded_lg()
+            .rounded(px(ui::R_SM))
             .bg(Palette::c(p.sidebar))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -2226,22 +2291,21 @@ impl DesktopApp {
 
         if ready_path.is_some() || dl_fid.is_some() {
             card = card
+                .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                 .cursor_pointer()
-                .on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(path) = &ready_path {
-                            open_external(path);
-                        } else if let Some(fid) = dl_fid {
-                            this.download_file(fid, cx);
-                        }
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(path) = &ready_path {
+                        open_local_file(path);
+                    } else if let Some(fid) = dl_fid {
+                        this.download_file(fid, cx);
+                    }
+                }))
                 .child(
                     div()
                         .flex_shrink_0()
                         .px_3()
                         .py_1()
-                        .rounded_lg()
+                        .rounded(px(ui::R_XS))
                         .bg(Palette::c(p.surface))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2304,6 +2368,8 @@ impl DesktopApp {
                         div()
                             .id("cancel-reply-btn")
                             .px_1()
+                            .rounded(px(ui::R_XS))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .text_xs()
                             .text_color(Palette::c(p.muted))
                             .cursor_pointer()
@@ -2338,6 +2404,8 @@ impl DesktopApp {
                         div()
                             .id("cancel-edit-btn")
                             .px_1()
+                            .rounded(px(ui::R_XS))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .text_xs()
                             .text_color(Palette::c(p.muted))
                             .cursor_pointer()
@@ -2354,35 +2422,26 @@ impl DesktopApp {
                 .px_3()
                 .py_2()
                 .flex()
-                .items_center()
+                .items_end()
                 .gap_2()
-                .child(
-                    div()
-                        .id("attach-file-btn")
-                        .px_3()
-                        .py_1()
-                        .rounded_xl()
-                        .bg(Palette::c(p.surface))
-                        .border_1()
-                        .border_color(Palette::c(p.border))
-                        .text_sm()
-                        .text_color(Palette::c(p.text))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.pick_and_send_attachment(cx)),
-                        )
-                        .child("📎"),
-                )
+                .child(secondary_button(
+                    "attach-file-btn",
+                    "Attach",
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| this.pick_and_send_attachment(cx)),
+                ))
                 .child(
                     div()
                         .id("composer-input-box")
                         .flex_1()
                         .min_w_0()
+                        .min_h(px(ui::CONTROL_H))
                         .max_h(px(180.0))
                         .overflow_y_scroll()
                         .px_3()
                         .py_2()
-                        .rounded_xl()
+                        .rounded(px(ui::R_SM))
                         .bg(Palette::c(p.surface))
                         .border_1()
                         .border_color(Palette::c(if composer_focused {
@@ -2399,32 +2458,21 @@ impl DesktopApp {
                         .cursor_text()
                         .on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.active_input = InputTarget::Composer;
-                                cx.notify();
+                                this.focus_input(InputTarget::Composer, cx)
                             }),
                         )
                         .child(composer_display),
                 )
-                .child(
-                    div()
-                        .id("send-msg-btn")
-                        .px_3()
-                        .py_1()
-                        .rounded_xl()
-                        .bg(Palette::c(p.accent))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.send_composer(cx)),
-                        )
-                        .child(if self.editing_msg.is_some() {
-                            "Save"
-                        } else {
-                            "Send"
-                        }),
-                ),
+                .child(primary_button(
+                    "send-msg-btn",
+                    if self.editing_msg.is_some() {
+                        "Save"
+                    } else {
+                        "Send"
+                    },
+                    p,
+                    cx.listener(|this, _, _, cx| this.send_composer(cx)),
+                )),
         )
     }
 
@@ -2475,8 +2523,7 @@ impl DesktopApp {
             .w_full()
             .min_h_full()
             .on_scroll(cx.listener(|this, event, window, cx| {
-                cx.stop_propagation();
-                this.handle_info_scroll(event, window, cx);
+                this.handle_scroll(ScrollTarget::Info, event, window, cx);
             }))
             .p_4()
             .flex()
@@ -2520,7 +2567,7 @@ impl DesktopApp {
             if has_meta {
                 let mut meta_box = div()
                     .p_3()
-                    .rounded_xl()
+                    .rounded(px(ui::R_SM))
                     .bg(Palette::c(p.surface))
                     .border_1()
                     .border_color(Palette::c(p.border))
@@ -2590,7 +2637,7 @@ impl DesktopApp {
                                     .text_color(Palette::c(p.accent))
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
-                                        open_external(&link_target);
+                                        open_external_url(&link_target);
                                     })
                                     .child(link),
                             ),
@@ -2665,7 +2712,7 @@ impl DesktopApp {
                         div()
                             .px_2()
                             .py_1()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -2743,22 +2790,28 @@ impl DesktopApp {
                         );
 
                     if !role.is_empty() {
+                        let is_owner = role == "owner";
                         name_row = name_row.child(
                             div()
                                 .flex_shrink_0()
                                 .px_2()
                                 .rounded_full()
-                                .bg(Palette::c(if role == "owner" {
+                                .bg(Palette::c(if is_owner {
                                     p.accent
                                 } else {
                                     p.surface_active
                                 }))
                                 .text_xs()
-                                .text_color(if role == "owner" {
-                                    rgb(0xffffff)
+                                .font_weight(if is_owner {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    Palette::c(p.accent)
+                                    FontWeight::NORMAL
                                 })
+                                .text_color(Palette::c(if is_owner {
+                                    p.accent_fg
+                                } else {
+                                    p.accent
+                                }))
                                 .child(role),
                         );
                     }
@@ -2768,14 +2821,13 @@ impl DesktopApp {
                             .id(SharedString::from(format!("info-member-{chat_id}-{uid}")))
                             .px_3()
                             .py_2()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .cursor_pointer()
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_contact_chat(uid, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_contact_chat(uid, cx);
+                            }))
                             .flex()
                             .items_center()
                             .gap_3()
@@ -2821,17 +2873,8 @@ impl DesktopApp {
                     .overflow_y_scroll()
                     .child(body),
             )
-            .when_some(info_thumb, |el, (top, h)| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(2.0))
-                        .top(px(top))
-                        .w(px(5.0))
-                        .h(px(h))
-                        .rounded_full()
-                        .bg(Palette::c(p.border)),
-                )
+            .when_some(info_thumb, |el, thumb| {
+                el.child(scrollbar_thumb(thumb, 2.0, 5.0, p))
             });
 
         div()
@@ -2859,24 +2902,15 @@ impl DesktopApp {
                             .text_color(Palette::c(p.text))
                             .child("Chat Info"),
                     )
-                    .child(
-                        div()
-                            .id("close-chat-info-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.surface))
-                            .text_xs()
-                            .text_color(Palette::c(p.muted))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.chat_info_open = false;
-                                    cx.notify();
-                                }),
-                            )
-                            .child("×"),
-                    ),
+                    .child(icon_button(
+                        "close-chat-info-btn",
+                        "×",
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.chat_info_open = false;
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(scrollable)
     }
@@ -2891,12 +2925,16 @@ impl DesktopApp {
         div()
             .id(id)
             .w_full()
-            .px_4()
-            .py_3()
-            .rounded_xl()
+            .min_h(px(ui::CONTROL_H))
+            .px_3()
+            .py_2()
+            .rounded(px(ui::R_SM))
             .bg(Palette::c(p.surface))
+            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
             .border_1()
             .border_color(Palette::c(p.border))
+            .flex()
+            .items_center()
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(Palette::c(p.text))
@@ -3052,10 +3090,12 @@ impl DesktopApp {
         };
 
         let mut card = div()
-            .w(px(440.0))
+            .w_full()
+            .max_w(px(440.0))
+            .mx_4()
             .max_h(px(580.0))
-            .p_4()
-            .rounded_xl()
+            .p_5()
+            .rounded(px(ui::R_MD))
             .bg(Palette::c(p.sidebar))
             .border_1()
             .border_color(Palette::c(p.border))
@@ -3075,21 +3115,12 @@ impl DesktopApp {
                             .text_color(Palette::c(p.text))
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .id("close-overlay-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.surface))
-                            .text_xs()
-                            .text_color(Palette::c(p.muted))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.close_overlay(cx)),
-                            )
-                            .child("×"),
-                    ),
+                    .child(icon_button(
+                        "close-overlay-btn",
+                        "×",
+                        p,
+                        cx.listener(|this, _, _, cx| this.close_overlay(cx)),
+                    )),
             );
 
         match overlay {
@@ -3145,7 +3176,7 @@ impl DesktopApp {
                     if has_bio || birthday.is_some() {
                         let mut extra = div()
                             .p_3()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
                             .border_1()
                             .border_color(Palette::c(p.border))
@@ -3232,14 +3263,13 @@ impl DesktopApp {
                                 .id(SharedString::from(format!("contact-row-{uid}")))
                                 .px_3()
                                 .py_2()
-                                .rounded_xl()
+                                .rounded(px(ui::R_SM))
                                 .bg(Palette::c(p.surface))
+                                .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                                 .cursor_pointer()
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.open_contact_chat(uid, cx);
-                                    }),
-                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_contact_chat(uid, cx);
+                                }))
                                 .flex()
                                 .items_center()
                                 .gap_3()
@@ -3289,8 +3319,7 @@ impl DesktopApp {
                         self.active_input == InputTarget::ContactSearch,
                         p,
                         cx.listener(|this, _, _, cx| {
-                            this.active_input = InputTarget::ContactSearch;
-                            cx.notify();
+                            this.focus_input(InputTarget::ContactSearch, cx)
                         }),
                     ))
                     .child(list);
@@ -3316,17 +3345,23 @@ impl DesktopApp {
                     for u in &self.contacts {
                         let uid = u.id;
                         let selected = self.selected_group_members.contains(&uid);
+                        let hover_bg = if selected {
+                            p.surface_active
+                        } else {
+                            p.surface_hover
+                        };
                         members = members.child(
                             div()
                                 .id(SharedString::from(format!("grp-member-{uid}")))
                                 .px_3()
                                 .py_2()
-                                .rounded_xl()
+                                .rounded(px(ui::R_SM))
                                 .bg(Palette::c(if selected {
                                     p.surface_active
                                 } else {
                                     p.surface
                                 }))
+                                .hover(move |s| s.bg(Palette::c(hover_bg)))
                                 .border_1()
                                 .border_color(Palette::c(if selected {
                                     p.accent
@@ -3334,11 +3369,9 @@ impl DesktopApp {
                                     p.border
                                 }))
                                 .cursor_pointer()
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_group_member(uid, cx);
-                                    }),
-                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_group_member(uid, cx);
+                                }))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3388,8 +3421,7 @@ impl DesktopApp {
                         self.active_input == InputTarget::GroupTitle,
                         p,
                         cx.listener(|this, _, _, cx| {
-                            this.active_input = InputTarget::GroupTitle;
-                            cx.notify();
+                            this.focus_input(InputTarget::GroupTitle, cx)
                         }),
                     ))
                     .child(
@@ -3402,24 +3434,12 @@ impl DesktopApp {
                             )),
                     )
                     .child(members)
-                    .child(
-                        div()
-                            .id("submit-new-group-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.accent))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .flex()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.submit_new_group(cx)),
-                            )
-                            .child("Create Group"),
-                    );
+                    .child(primary_button(
+                        "submit-new-group-btn",
+                        "Create Group",
+                        p,
+                        cx.listener(|this, _, _, cx| this.submit_new_group(cx)),
+                    ));
             }
             Overlay::NewChannel => {
                 card = card
@@ -3435,8 +3455,7 @@ impl DesktopApp {
                         self.active_input == InputTarget::ChannelTitle,
                         p,
                         cx.listener(|this, _, _, cx| {
-                            this.active_input = InputTarget::ChannelTitle;
-                            cx.notify();
+                            this.focus_input(InputTarget::ChannelTitle, cx)
                         }),
                     ))
                     .child(self.render_input_box(
@@ -3451,28 +3470,15 @@ impl DesktopApp {
                         self.active_input == InputTarget::ChannelDesc,
                         p,
                         cx.listener(|this, _, _, cx| {
-                            this.active_input = InputTarget::ChannelDesc;
-                            cx.notify();
+                            this.focus_input(InputTarget::ChannelDesc, cx)
                         }),
                     ))
-                    .child(
-                        div()
-                            .id("submit-new-channel-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.accent))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .flex()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.submit_new_channel(cx)),
-                            )
-                            .child("Create Channel"),
-                    );
+                    .child(primary_button(
+                        "submit-new-channel-btn",
+                        "Create Channel",
+                        p,
+                        cx.listener(|this, _, _, cx| this.submit_new_channel(cx)),
+                    ));
             }
             Overlay::Settings => {
                 let mut theme_row = div().flex().gap_2();
@@ -3482,20 +3488,24 @@ impl DesktopApp {
                         div()
                             .id(SharedString::from(format!("theme-{:?}", mode)))
                             .flex_1()
+                            .h(px(ui::CONTROL_H))
                             .px_3()
-                            .py_1()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(if active { p.accent } else { p.surface }))
+                            .hover(move |s| {
+                                if active {
+                                    s.opacity(0.9)
+                                } else {
+                                    s.bg(Palette::c(p.surface_hover))
+                                }
+                            })
                             .border_1()
                             .border_color(Palette::c(if active { p.accent } else { p.border }))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if active {
-                                rgb(0xffffff)
-                            } else {
-                                Palette::c(p.text)
-                            })
+                            .text_color(Palette::c(if active { p.accent_fg } else { p.text }))
                             .flex()
+                            .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .on_click(
@@ -3538,19 +3548,19 @@ impl DesktopApp {
                     .child(
                         div()
                             .id("set-sort-mode")
+                            .min_h(px(ui::CONTROL_H))
                             .px_3()
                             .py_2()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .border_1()
                             .border_color(Palette::c(p.border))
                             .flex()
                             .items_center()
                             .justify_between()
                             .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.cycle_sort_mode(cx)),
-                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_sort_mode(cx)))
                             .child(
                                 div()
                                     .text_xs()
@@ -3566,25 +3576,13 @@ impl DesktopApp {
                             ),
                     )
                     .child(
-                        div()
-                            .id("settings-logout-btn")
-                            .mt_2()
-                            .px_3()
-                            .py_1()
-                            .rounded_xl()
-                            .bg(Palette::c(p.surface))
-                            .border_1()
-                            .border_color(Palette::c(p.danger))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::c(p.danger))
-                            .flex()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.log_out(cx)),
-                            )
-                            .child("Log Out"),
+                        danger_button(
+                            "settings-logout-btn",
+                            "Log Out",
+                            p,
+                            cx.listener(|this, _, _, cx| this.log_out(cx)),
+                        )
+                        .mt_2(),
                     );
             }
             Overlay::Forward {
@@ -3610,20 +3608,19 @@ impl DesktopApp {
                             .id(SharedString::from(format!("fwd-target-{to_chat_id}")))
                             .px_3()
                             .py_2()
-                            .rounded_xl()
+                            .rounded(px(ui::R_SM))
                             .bg(Palette::c(p.surface))
+                            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
                             .cursor_pointer()
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.execute_forward(
-                                        to_chat_id,
-                                        from_chat_id,
-                                        message_id,
-                                        without_sender,
-                                        cx,
-                                    );
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.execute_forward(
+                                    to_chat_id,
+                                    from_chat_id,
+                                    message_id,
+                                    without_sender,
+                                    cx,
+                                );
+                            }))
                             .flex()
                             .items_center()
                             .gap_3()
@@ -3669,8 +3666,7 @@ impl DesktopApp {
                         self.active_input == InputTarget::ForwardFilter,
                         p,
                         cx.listener(|this, _, _, cx| {
-                            this.active_input = InputTarget::ForwardFilter;
-                            cx.notify();
+                            this.focus_input(InputTarget::ForwardFilter, cx)
                         }),
                     ))
                     .child(targets);
@@ -3703,10 +3699,12 @@ impl DesktopApp {
     ) -> impl IntoElement {
         div()
             .id(id)
+            .min_h(px(ui::CONTROL_H))
             .px_3()
             .py_2()
-            .rounded_xl()
+            .rounded(px(ui::R_SM))
             .bg(Palette::c(p.surface))
+            .hover(move |s| s.bg(Palette::c(p.surface_hover)))
             .border_1()
             .border_color(Palette::c(p.border))
             .flex()

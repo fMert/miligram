@@ -85,9 +85,9 @@ impl CoreState {
 
     pub fn upsert_chat(&mut self, mut chat: ChatSummary) -> Option<i32> {
         if let Some(fid) = chat.avatar_file_id {
-            self.file_chats.entry(fid).or_default().insert(chat.id);
+            self.track_file_chat(fid, chat.id);
             if let Some(path) = &chat.avatar_path {
-                self.files.insert(fid, path.clone());
+                self.cache_file(fid, path.clone());
             } else if let Some(cached) = self.files.get(&fid) {
                 chat.avatar_path = Some(cached.clone());
             }
@@ -101,7 +101,7 @@ impl CoreState {
         }
         let need_avatar = if chat.avatar_path.is_none() {
             chat.avatar_file_id
-                .filter(|fid| self.requested_files.insert(*fid))
+                .filter(|fid| self.mark_file_requested(*fid))
         } else {
             None
         };
@@ -244,8 +244,10 @@ impl CoreState {
     }
 
     pub fn upsert_user(&mut self, mut user: UserProfile) -> (Vec<i64>, bool, Option<i32>) {
+        let uid = user.id;
+        self.requested_users.remove(&uid);
         // Preserve previously fetched bio/birthday when a plain `updateUser` arrives.
-        if let Some(existing) = self.users.get(&user.id) {
+        if let Some(existing) = self.users.get(&uid) {
             if user.bio.is_empty() && !existing.bio.is_empty() {
                 user.bio = existing.bio.clone();
             }
@@ -253,21 +255,42 @@ impl CoreState {
                 user.birthday = existing.birthday.clone();
             }
         }
+        if self.users.len() >= MAX_CACHED_USERS && !self.users.contains_key(&uid) {
+            // shortcut: arbitrary hash-order eviction over cap (preserves `me`);
+            // upgrade to LRU if user cache thrashing appears in long sessions.
+            let me_id = self.me.as_ref().map(|m| m.id);
+            let mut keep_budget =
+                (MAX_CACHED_USERS / 2).saturating_sub(usize::from(me_id.is_some()));
+            self.users.retain(|&id, _| {
+                if me_id == Some(id) {
+                    return true;
+                }
+                if keep_budget > 0 {
+                    keep_budget -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            self.prune_dead_file_users();
+        }
         if let Some(fid) = user.avatar_file_id {
-            self.file_users.entry(fid).or_default().insert(user.id);
+            if self.file_users.len() >= MAX_CACHED_FILES && !self.file_users.contains_key(&fid) {
+                self.prune_dead_file_users();
+            }
+            self.file_users.entry(fid).or_default().insert(uid);
             if let Some(path) = &user.avatar_path {
-                self.files.insert(fid, path.clone());
+                self.cache_file(fid, path.clone());
             } else if let Some(cached) = self.files.get(&fid) {
                 user.avatar_path = Some(cached.clone());
             }
         }
         let need_avatar = if user.avatar_path.is_none() {
             user.avatar_file_id
-                .filter(|fid| self.requested_files.insert(*fid))
+                .filter(|fid| self.mark_file_requested(*fid))
         } else {
             None
         };
-        let uid = user.id;
         let display_name = user.display_name.clone();
         let status_text = user.status_text.clone();
         self.users.insert(uid, user.clone());
@@ -324,7 +347,7 @@ impl CoreState {
     }
 
     pub fn update_file_path(&mut self, file_id: i32, local_path: String) -> (bool, Vec<i64>, bool) {
-        self.files.insert(file_id, local_path.clone());
+        self.cache_file(file_id, local_path.clone());
         self.manual_downloads.remove(&file_id);
         let mut chats_changed = false;
         for uid in self.file_users.get(&file_id).into_iter().flatten() {
@@ -380,7 +403,7 @@ impl CoreState {
                     msg.sender_name = user.display_name.clone();
                 } else {
                     self.pending_sender.entry(uid).or_default().insert(msg.chat_id);
-                    if self.requested_users.insert(uid) {
+                    if self.mark_user_requested(uid) {
                         missing_uid = Some(uid);
                     }
                 }
@@ -416,11 +439,11 @@ impl CoreState {
         }
 
         for fid in [msg.download_file_id, msg.media_file_id].into_iter().flatten() {
-            self.file_chats.entry(fid).or_default().insert(msg.chat_id);
+            self.track_file_chat(fid, msg.chat_id);
         }
         if let Some(dl_fid) = msg.download_file_id {
             if let Some(path) = &msg.download_path {
-                self.files.insert(dl_fid, path.clone());
+                self.cache_file(dl_fid, path.clone());
             } else if let Some(cached) = self.files.get(&dl_fid) {
                 msg.download_path = Some(cached.clone());
             }
@@ -429,7 +452,7 @@ impl CoreState {
         let mut auto_dl_fid = None;
         if let Some(fid) = msg.media_file_id {
             if let Some(path) = &msg.media_path {
-                self.files.insert(fid, path.clone());
+                self.cache_file(fid, path.clone());
             } else if let Some(cached) = self.files.get(&fid) {
                 msg.media_path = Some(cached.clone());
             } else if allow_auto_download
@@ -437,7 +460,7 @@ impl CoreState {
                     msg.media_kind,
                     MediaKind::Photo | MediaKind::Sticker | MediaKind::Animation | MediaKind::Video | MediaKind::VideoNote
                 )
-                && self.requested_files.insert(fid)
+                && self.mark_file_requested(fid)
             {
                 auto_dl_fid = Some(fid);
             }
@@ -576,25 +599,33 @@ impl CoreState {
         mut message: MessageItem,
     ) -> (Vec<MessageItem>, Option<i64>, Option<i32>) {
         let (missing_uid, auto_dl) = self.enrich_message(&mut message, true);
-        let entry = self.messages_by_chat.entry(message.chat_id).or_default();
+        let chat_id = message.chat_id;
+        let entry = self.messages_by_chat.entry(chat_id).or_default();
         if let Some(existing) = entry.iter_mut().find(|m| m.id == message.id) {
             *existing = message.clone();
         } else {
             entry.push(message.clone());
         }
         sort_messages(entry);
-        if !self.history_chats.contains(&message.chat_id) {
+        let trimmed = !self.history_chats.contains(&chat_id) && entry.len() > MESSAGE_TAIL_CAP;
+        if trimmed {
             trim_to_newest(entry, MESSAGE_TAIL_CAP);
         }
-        (entry.clone(), missing_uid, auto_dl)
+        let out = entry.clone();
+        if trimmed {
+            self.prune_chat_indexes(chat_id);
+        }
+        (out, missing_uid, auto_dl)
     }
 
-    /// Drop a closed chat's scrolled-in history, keeping the newest tail for previews.
+    /// Drop a closed chat's scrolled-in history, keeping the newest tail for previews,
+    /// and prune dead `file_chats` / `pending_sender` references for that chat.
     pub fn trim_chat_messages(&mut self, chat_id: i64) {
         self.history_chats.remove(&chat_id);
         if let Some(entry) = self.messages_by_chat.get_mut(&chat_id) {
             trim_to_newest(entry, MESSAGE_TAIL_CAP);
         }
+        self.prune_chat_indexes(chat_id);
     }
 
     pub fn merge_messages(
@@ -620,10 +651,13 @@ impl CoreState {
         }
         self.history_chats.insert(chat_id);
         let entry = self.messages_by_chat.entry(chat_id).or_default();
+        let mut index_by_id: HashMap<i64, usize> =
+            entry.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
         for msg in resolved {
-            if let Some(existing) = entry.iter_mut().find(|m| m.id == msg.id) {
-                *existing = msg;
+            if let Some(&idx) = index_by_id.get(&msg.id) {
+                entry[idx] = msg;
             } else {
+                index_by_id.insert(msg.id, entry.len());
                 entry.push(msg);
             }
         }
@@ -698,6 +732,87 @@ impl CoreState {
             })
             .unwrap_or_default()
     }
+
+    fn pinned_file_ids(&self) -> HashSet<i32> {
+        let mut pinned: HashSet<i32> = self
+            .chats
+            .values()
+            .filter_map(|c| c.avatar_file_id)
+            .collect();
+        if let Some(fid) = self.me.as_ref().and_then(|m| m.avatar_file_id) {
+            pinned.insert(fid);
+        }
+        pinned
+    }
+
+    fn cache_file(&mut self, fid: i32, path: String) {
+        self.requested_files.remove(&fid);
+        if self.files.len() >= MAX_CACHED_FILES && !self.files.contains_key(&fid) {
+            let pinned = self.pinned_file_ids();
+            cap_file_map(&mut self.files, fid, &pinned);
+        }
+        self.files.insert(fid, path);
+    }
+
+    fn track_file_chat(&mut self, fid: i32, chat_id: i64) {
+        if self.file_chats.len() >= MAX_CACHED_FILES && !self.file_chats.contains_key(&fid) {
+            let pinned = self.pinned_file_ids();
+            cap_file_map(&mut self.file_chats, fid, &pinned);
+        }
+        self.file_chats.entry(fid).or_default().insert(chat_id);
+    }
+
+    fn mark_file_requested(&mut self, fid: i32) -> bool {
+        cap_set_before_insert(&mut self.requested_files, &fid, MAX_CACHED_FILES);
+        self.requested_files.insert(fid)
+    }
+
+    fn mark_user_requested(&mut self, uid: i64) -> bool {
+        cap_set_before_insert(&mut self.requested_users, &uid, MAX_CACHED_USERS);
+        self.requested_users.insert(uid)
+    }
+
+    fn prune_dead_file_users(&mut self) {
+        let users = &self.users;
+        self.file_users.retain(|&fid, uids| {
+            uids.retain(|u| users.get(u).and_then(|p| p.avatar_file_id) == Some(fid));
+            !uids.is_empty()
+        });
+    }
+
+    fn prune_chat_indexes(&mut self, chat_id: i64) {
+        let mut live_files: HashSet<i32> = self
+            .chats
+            .get(&chat_id)
+            .and_then(|c| c.avatar_file_id)
+            .into_iter()
+            .collect();
+        let mut live_pending: HashSet<i64> = HashSet::new();
+        if let Some(msgs) = self.messages_by_chat.get(&chat_id) {
+            for m in msgs {
+                live_files.extend([m.media_file_id, m.download_file_id].into_iter().flatten());
+                if let Some(uid) = m
+                    .sender_name
+                    .strip_prefix("User #")
+                    .and_then(|s| s.parse().ok())
+                {
+                    live_pending.insert(uid);
+                }
+            }
+        }
+        self.file_chats.retain(|fid, chats| {
+            if !live_files.contains(fid) {
+                chats.remove(&chat_id);
+            }
+            !chats.is_empty()
+        });
+        self.pending_sender.retain(|uid, chats| {
+            if !live_pending.contains(uid) {
+                chats.remove(&chat_id);
+            }
+            !chats.is_empty()
+        });
+    }
 }
 
 /// Index into `CoreState::scope_muted` for TDLib's notification scope of this chat kind.
@@ -759,6 +874,42 @@ fn compare_chats(a: &ChatSummary, b: &ChatSummary, mode: ChatSortMode) -> Orderi
 // ponytail: closed/never-opened chats keep only the newest 50 messages (plus optimistic ones);
 // UIs refetch history on open. Raise or make it per-chat if previews need more.
 const MESSAGE_TAIL_CAP: usize = 50;
+const MAX_CACHED_USERS: usize = 2_000;
+const MAX_CACHED_FILES: usize = 4_000;
+
+// shortcut: arbitrary hash-order eviction over cap (preserves `me` and active chat avatars);
+// upgrade to LRU if cache thrashing shows up in long sessions.
+fn cap_file_map<V>(map: &mut HashMap<i32, V>, incoming_fid: i32, pinned: &HashSet<i32>) {
+    if map.len() < MAX_CACHED_FILES || map.contains_key(&incoming_fid) {
+        return;
+    }
+    let mut keep_budget = (MAX_CACHED_FILES / 2).saturating_sub(pinned.len());
+    map.retain(|fid, _| {
+        if pinned.contains(fid) {
+            return true;
+        }
+        if keep_budget > 0 {
+            keep_budget -= 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn cap_set_before_insert<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, key: &T, max: usize) {
+    if set.len() >= max && !set.contains(key) {
+        let mut keep = max / 2;
+        set.retain(|_| {
+            if keep > 0 {
+                keep -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
 
 /// `messages` is sorted oldest-first; keeps the newest `cap` plus unsent optimistic messages.
 fn trim_to_newest(messages: &mut Vec<MessageItem>, cap: usize) {
@@ -973,5 +1124,167 @@ fn append_bare_url_spans(plain: &str, spans: &mut Vec<FormattedSpan>) {
             });
         }
         search_from = end.max(start + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_msg(chat_id: i64, id: i64, ts: i64, sender: &str, text: &str) -> MessageItem {
+        MessageItem {
+            id,
+            local_id: None,
+            chat_id,
+            topic_id: None,
+            sender_name: sender.to_string(),
+            is_outgoing: false,
+            text: text.to_string(),
+            entities: Vec::new(),
+            timestamp: ts,
+            delivery_state: MessageDeliveryState::Sent,
+            is_read: false,
+            is_edited: false,
+            reply_to_message_id: None,
+            reply_preview: None,
+            media_kind: MediaKind::None,
+            media_file_id: None,
+            media_path: None,
+            media_width: 0,
+            media_height: 0,
+            media_file_name: None,
+            media_size_bytes: 0,
+            download_file_id: None,
+            download_path: None,
+            reactions: Vec::new(),
+            media_minithumbnail: None,
+        }
+    }
+
+    fn mk_user(id: i64, avatar_fid: Option<i32>, avatar_path: Option<&str>) -> UserProfile {
+        UserProfile {
+            id,
+            first_name: format!("U{id}"),
+            last_name: String::new(),
+            display_name: format!("U{id}"),
+            username: String::new(),
+            phone_number: String::new(),
+            bio: String::new(),
+            birthday: None,
+            status_text: String::new(),
+            avatar_file_id: avatar_fid,
+            avatar_path: avatar_path.map(str::to_string),
+        }
+    }
+
+    fn mk_chat(id: i64, avatar_fid: Option<i32>, avatar_path: Option<&str>) -> ChatSummary {
+        ChatSummary {
+            id,
+            title: format!("Chat {id}"),
+            kind: ChatKind::Private { user_id: id },
+            is_forum: false,
+            last_message_preview: String::new(),
+            last_message_timestamp: 0,
+            unread_count: 0,
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            folder_ids: Vec::new(),
+            order: 1,
+            last_read_outbox_message_id: 0,
+            avatar_file_id: avatar_fid,
+            avatar_path: avatar_path.map(str::to_string),
+            typing_status: None,
+            status_subtitle: String::new(),
+            draft_text: None,
+        }
+    }
+
+    #[test]
+    fn merge_messages_updates_in_place_without_duplicates_and_orders_chronologically() {
+        let mut st = CoreState::new(true);
+        st.merge_messages(
+            1,
+            vec![
+                mk_msg(1, 30, 300, "Bob", "third"),
+                mk_msg(1, 10, 100, "Ann", "first"),
+            ],
+        );
+
+        let mut reply = mk_msg(1, 25, 250, "Bob", "reply");
+        reply.reply_to_message_id = Some(5);
+        let (merged, _, _) = st.merge_messages(
+            1,
+            vec![
+                mk_msg(1, 10, 100, "Ann", "first-edited"),
+                mk_msg(1, 5, 50, "Ann", "zero"),
+                mk_msg(1, 20, 200, "Bob", "second"),
+                mk_msg(1, 20, 200, "Bob", "second-dup"),
+                reply,
+            ],
+        );
+
+        let ids: Vec<i64> = merged.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![5, 10, 20, 25, 30]);
+        assert_eq!(merged[1].text, "first-edited");
+        assert_eq!(merged[2].text, "second-dup");
+        assert_eq!(merged[3].reply_preview.as_deref(), Some("Ann: zero"));
+    }
+
+    #[test]
+    fn trim_chat_messages_cleans_stale_indexes_and_caches_stay_bounded() {
+        let mut st = CoreState::new(true);
+        st.upsert_chat(mk_chat(1, Some(999), Some("/a/chat1.jpg")));
+
+        let incoming: Vec<MessageItem> = (1..=70)
+            .map(|i| {
+                let mut m = mk_msg(1, i, i * 10, &format!("User #{}", 1000 + i), "hi");
+                m.media_kind = MediaKind::Photo;
+                m.media_file_id = Some(5000 + i as i32);
+                m
+            })
+            .collect();
+        st.merge_messages(1, incoming);
+        assert_eq!(st.messages_for_chat(1).len(), 70);
+
+        st.trim_chat_messages(1);
+        assert_eq!(st.messages_for_chat(1).len(), MESSAGE_TAIL_CAP);
+        // Chat avatar and newest tail remain tracked; dropped older messages are pruned.
+        assert!(st.file_chats.contains_key(&999));
+        assert!(st.file_chats.contains_key(&5070));
+        assert!(!st.file_chats.contains_key(&5001));
+        assert!(st.pending_sender.contains_key(&1070));
+        assert!(!st.pending_sender.contains_key(&1001));
+
+        // Pin `me` and active chat avatar, then flood all caches past their caps.
+        let me = mk_user(1, Some(777), Some("/a/me.jpg"));
+        st.me = Some(me.clone());
+        st.upsert_user(me);
+
+        for uid in 2..=(MAX_CACHED_USERS as i64 + 300) {
+            let fid = 10_000 + uid as i32;
+            st.upsert_user(mk_user(uid, Some(fid), None));
+            let mut m = mk_msg(2, uid, uid, &format!("User #{}", 50_000 + uid), "x");
+            m.media_kind = MediaKind::Photo;
+            m.media_file_id = Some(fid);
+            st.enrich_message(&mut m, true);
+        }
+        for fid in 100_000..(100_000 + MAX_CACHED_FILES as i32 + 300) {
+            st.update_file_path(fid, format!("/f/{fid}"));
+            st.track_file_chat(fid, 2);
+            st.mark_file_requested(fid + 50_000);
+        }
+
+        assert!(st.users.len() <= MAX_CACHED_USERS);
+        assert!(st.requested_users.len() <= MAX_CACHED_USERS);
+        assert!(st.files.len() <= MAX_CACHED_FILES);
+        assert!(st.requested_files.len() <= MAX_CACHED_FILES);
+        assert!(st.file_users.len() <= MAX_CACHED_FILES);
+        assert!(st.file_chats.len() <= MAX_CACHED_FILES);
+        // `me` and pinned chat/me avatars survive eviction.
+        assert!(st.users.contains_key(&1));
+        assert!(st.files.contains_key(&777));
+        assert!(st.files.contains_key(&999));
+        assert!(st.file_chats.contains_key(&999));
     }
 }

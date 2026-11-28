@@ -30,6 +30,7 @@
     <string name="enter_code">Giriş kodunu girin (%1$s)</string>
     <string name="check_telegram">Telegram\'ı kontrol edin</string>
     <string name="verify_code">Kodu Doğrula</string>
+    <string name="change_phone_number">Telefon numarasını değiştir</string>
     <string name="enter_password">2FA şifresini girin%1$s</string>
     <string name="password_hint_suffix">" (ipucu: %1$s)"</string>
     <string name="password">Şifre</string>
@@ -44,12 +45,12 @@
     <string name="account">Hesap</string>
     <string name="miligram_account">Miligram Hesabı</string>
     <string name="tap_to_view_profile">Profili görmek için dokunun</string>
-    <string name="menu_my_profile">👤  Profilim</string>
-    <string name="menu_saved_messages">🔖  Kayıtlı Mesajlar</string>
-    <string name="menu_contacts">👥  Kişiler</string>
-    <string name="menu_new_group">➕  Yeni Grup</string>
-    <string name="menu_new_channel">📢  Yeni Kanal</string>
-    <string name="menu_settings">⚙  Ayarlar</string>
+    <string name="menu_my_profile">Profilim</string>
+    <string name="menu_saved_messages">Kayıtlı Mesajlar</string>
+    <string name="menu_contacts">Kişiler</string>
+    <string name="menu_new_group">Yeni Grup</string>
+    <string name="menu_new_channel">Yeni Kanal</string>
+    <string name="menu_settings">Ayarlar</string>
     <string name="profile_not_loaded">Profil henüz yüklenmedi.</string>
     <string name="profile_name">Ad: %1$s</string>
     <string name="profile_username">Kullanıcı adı: @%1$s</string>

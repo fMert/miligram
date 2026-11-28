@@ -39,7 +39,7 @@ data class ThemePalette(
                     if (isDark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600,
                 )
             } else {
-                if (isDark) 0xFF8AB4F8.toInt() else 0xFF1A73E8.toInt()
+                if (isDark) 0xFF58A6FF.toInt() else 0xFF1254D8.toInt()
             }
 
             val accentText = if (dynamic) {
@@ -48,38 +48,38 @@ data class ThemePalette(
                     if (isDark) android.R.color.system_accent1_900 else android.R.color.system_neutral1_0,
                 )
             } else {
-                if (isDark) 0xFF0A192F.toInt() else Color.WHITE
+                if (isDark) 0xFF061324.toInt() else Color.WHITE
             }
 
             return if (isDark) {
                 val baseBg = when {
                     amoledBlack -> Color.BLACK
                     dynamic -> ContextCompat.getColor(context, android.R.color.system_neutral1_900)
-                    else -> 0xFF121212.toInt()
+                    else -> 0xFF0E1116.toInt()
                 }
                 val surface = when {
-                    amoledBlack -> 0xFF0A0A0A.toInt()
+                    amoledBlack -> 0xFF0B0D11.toInt()
                     dynamic -> ContextCompat.getColor(context, android.R.color.system_neutral1_800)
-                    else -> 0xFF1E1E1E.toInt()
+                    else -> 0xFF13171F.toInt()
                 }
-                val surfaceAlt = if (amoledBlack) 0xFF141414.toInt() else 0xFF282828.toInt()
-                val bubbleOut = if (dynamic) {
-                    ContextCompat.getColor(context, android.R.color.system_accent1_800)
-                } else {
-                    0xFF1E3A5F.toInt()
+                val surfaceAlt = if (amoledBlack) 0xFF171C24.toInt() else 0xFF1E2533.toInt()
+                val bubbleOut = when {
+                    dynamic -> ContextCompat.getColor(context, android.R.color.system_accent1_800)
+                    amoledBlack -> 0xFF122B4A.toInt()
+                    else -> 0xFF163252.toInt()
                 }
                 ThemePalette(
                     isDark = true,
                     bg = baseBg,
                     surface = surface,
                     surfaceAlt = surfaceAlt,
-                    textPrimary = 0xFFF2F4F7.toInt(),
-                    textSecondary = 0xFFA0A8B0.toInt(),
+                    textPrimary = if (amoledBlack) 0xFFF2F5F9.toInt() else 0xFFEDF2F7.toInt(),
+                    textSecondary = 0xFF9AA4B2.toInt(),
                     accent = accent,
                     accentText = accentText,
                     bubbleOut = bubbleOut,
                     bubbleIn = surfaceAlt,
-                    divider = if (amoledBlack) 0xFF1C1C1C.toInt() else 0xFF2C2C2C.toInt(),
+                    divider = if (amoledBlack) 0xFF1F2530.toInt() else 0xFF273042.toInt(),
                     errorBg = 0xFF441616.toInt(),
                     errorText = 0xFFFFB4AB.toInt(),
                     badgeBg = accent,
@@ -89,7 +89,7 @@ data class ThemePalette(
                 val baseBg = if (dynamic) {
                     ContextCompat.getColor(context, android.R.color.system_neutral1_10)
                 } else {
-                    0xFFFAFAFA.toInt()
+                    0xFFF4F6F9.toInt()
                 }
                 val surface = if (dynamic) {
                     ContextCompat.getColor(context, android.R.color.system_neutral1_50)
@@ -105,14 +105,14 @@ data class ThemePalette(
                     isDark = false,
                     bg = baseBg,
                     surface = surface,
-                    surfaceAlt = 0xFFEDEDED.toInt(),
-                    textPrimary = 0xFF111315.toInt(),
-                    textSecondary = 0xFF5F6368.toInt(),
+                    surfaceAlt = 0xFFE9EEF4.toInt(),
+                    textPrimary = 0xFF111827.toInt(),
+                    textSecondary = 0xFF4E5866.toInt(),
                     accent = accent,
                     accentText = accentText,
                     bubbleOut = bubbleOut,
-                    bubbleIn = 0xFFEAECEF.toInt(),
-                    divider = 0xFFE0E0E0.toInt(),
+                    bubbleIn = 0xFFE9EEF4.toInt(),
+                    divider = 0xFFD2DAE4.toInt(),
                     errorBg = 0xFFFFDAD6.toInt(),
                     errorText = 0xFF690005.toInt(),
                     badgeBg = accent,
@@ -138,11 +138,13 @@ object Ui {
     /** Horizontal gutter for screen edges, top bars, list rows and the composer. */
     const val GUTTER = M
 
-    // Corner radii.
-    /** Small inner elements: reply bar, media inside a bubble, file/voice buttons, text inputs. */
-    const val R_SM = 8
-    /** Controls and cards: buttons, banners, pinned bar, dialogs' inner boxes. */
-    const val R_MD = 12
+    // Corner radii (concentric hierarchy).
+    /** Small badges, reply bars, inner/grouped bubble corners. */
+    const val R_XS = 6
+    /** Inputs, buttons, icon buttons, media previews inside bubbles. */
+    const val R_SM = 10
+    /** Banners, cards, dialogs. */
+    const val R_MD = 16
     /** Message bubbles. */
     const val R_LG = 18
     /** Fully rounded: folder tabs, badges, reaction chips, date headers. */

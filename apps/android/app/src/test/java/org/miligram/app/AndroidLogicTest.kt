@@ -231,4 +231,77 @@ class AndroidLogicTest {
         assertEquals(listOf("https://a.b/c", "http://x.y/z"), bareUrlRanges(text).map { text.substring(it) })
         assertTrue(bareUrlRanges("no links here").isEmpty())
     }
+
+    @Test
+    fun bubbleCornerRadiiMatchDirectionAndGrouping() {
+        val big = 18f
+        val small = 6f
+        // Standalone outgoing (onRight = true): BR is directional small, other 3 are big.
+        assertEquals(
+            listOf(big, big, big, big, small, small, big, big),
+            bubbleCornerRadii(onRight = true, groupedWithPrev = false, big = big, small = small).toList(),
+        )
+        // Grouped outgoing: TR and BR are small, left side stays big.
+        assertEquals(
+            listOf(big, big, small, small, small, small, big, big),
+            bubbleCornerRadii(onRight = true, groupedWithPrev = true, big = big, small = small).toList(),
+        )
+        // Standalone incoming (onRight = false): BL is directional small, other 3 are big.
+        assertEquals(
+            listOf(big, big, big, big, big, big, small, small),
+            bubbleCornerRadii(onRight = false, groupedWithPrev = false, big = big, small = small).toList(),
+        )
+        // Grouped incoming: TL and BL are small, right side stays big.
+        assertEquals(
+            listOf(small, small, big, big, big, big, small, small),
+            bubbleCornerRadii(onRight = false, groupedWithPrev = true, big = big, small = small).toList(),
+        )
+    }
+
+    @Test
+    fun avatarColorsMeetWcagAaWithWhiteText() {
+        fun relLuminance(argb: Int): Double {
+            fun ch(shift: Int): Double {
+                val c = ((argb ushr shift) and 0xFF) / 255.0
+                return if (c <= 0.03928) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+        }
+        for (seed in 0L until 8L) {
+            val lum = relLuminance(MiligramLogic.avatarColor(seed))
+            val ratio = (1.0 + 0.05) / (lum + 0.05)
+            assertTrue("avatarColor($seed) contrast ratio $ratio < 4.5", ratio >= 4.5)
+        }
+    }
+
+    @Test
+    fun tdlibDirsStayStableAcrossUpdatesAndMigrateLegacyOnce() {
+        val root = java.nio.file.Files.createTempDirectory("miligram-session-test").toFile()
+        try {
+            val (prodDb, prodFiles) = MiligramLogic.tdlibDirs(root, useTestDc = false)
+            val (testDb, testFiles) = MiligramLogic.tdlibDirs(root, useTestDc = true)
+            assertEquals("prod_dc/tdlib-db", prodDb.relativeTo(root).path)
+            assertEquals("prod_dc/tdlib-files", prodFiles.relativeTo(root).path)
+            assertEquals("test_dc/tdlib-db", testDb.relativeTo(root).path)
+            assertEquals("test_dc/tdlib-files", testFiles.relativeTo(root).path)
+
+            // Simulate legacy logged-in DB + brand-new unauthenticated prod_dc DB.
+            val legacyDb = java.io.File(root, "tdlib-db").apply { mkdirs() }
+            java.io.File(legacyDb, "td.binlog").writeText("logged-in-session")
+            prodDb.mkdirs()
+            java.io.File(prodDb, "td.binlog").writeText("unauth-temp")
+
+            // First call restores the legacy session and removes the legacy folder.
+            MiligramLogic.migrateLegacyDir(legacyDb, prodDb)
+            assertFalse(legacyDb.exists())
+            assertEquals("logged-in-session", java.io.File(prodDb, "td.binlog").readText())
+
+            // Subsequent launches never touch the existing prod_dc session.
+            java.io.File(prodDb, "td.binlog").writeText("updated-session")
+            MiligramLogic.migrateLegacyDir(legacyDb, prodDb)
+            assertEquals("updated-session", java.io.File(prodDb, "td.binlog").readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

@@ -103,14 +103,14 @@ object MiligramLogic {
     }
 
     private val avatarColors = intArrayOf(
-        0xFFE57373.toInt(),
-        0xFFF06292.toInt(),
-        0xFFBA68C8.toInt(),
-        0xFF64B5F6.toInt(),
-        0xFF4DB6AC.toInt(),
-        0xFF81C784.toInt(),
-        0xFFFFB74D.toInt(),
-        0xFFA1887F.toInt(),
+        0xFFC94A54.toInt(),
+        0xFFB85D19.toInt(),
+        0xFF6D4EC9.toInt(),
+        0xFF2E7D4F.toInt(),
+        0xFF197A82.toInt(),
+        0xFF2563B8.toInt(),
+        0xFFB53D7B.toInt(),
+        0xFF7B5E57.toInt(),
     )
 
     fun initials(name: String): String {
@@ -158,12 +158,6 @@ object MiligramLogic {
 
     fun isImageMime(mimeType: String?): Boolean =
         mimeType?.startsWith("image/", ignoreCase = true) == true
-
-    fun isImageFilePath(path: String?): Boolean {
-        if (path.isNullOrBlank()) return false
-        val ext = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        return ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
-    }
 
     fun mediaDisplayLabel(
         msg: MessageItem,
@@ -260,6 +254,27 @@ object MiligramLogic {
         if (details.linkCount > 0u) add("${details.linkCount} links")
         if (details.pollCount > 0u) add("${details.pollCount} polls")
     }.joinToString(" · ")
+
+    /**
+     * INVARIANT: Never change these paths without migrating existing sessions — changing
+     * TDLib's `database_directory` logs users out across app updates.
+     */
+    fun tdlibDirs(baseDir: File, useTestDc: Boolean): Pair<File, File> {
+        val dcDir = File(baseDir, if (useTestDc) "test_dc" else "prod_dc")
+        return File(dcDir, "tdlib-db") to File(dcDir, "tdlib-files")
+    }
+
+    /** One-time move of a legacy non-empty TDLib dir into its DC-scoped target without losing data. */
+    fun migrateLegacyDir(legacy: File, target: File) {
+        if (!legacy.isDirectory || legacy.list().isNullOrEmpty()) return
+        target.parentFile?.mkdirs()
+        if (target.exists()) target.deleteRecursively()
+        if (!legacy.renameTo(target)) {
+            if (legacy.copyRecursively(target, overwrite = true)) {
+                legacy.deleteRecursively()
+            }
+        }
+    }
 }
 
 /**
@@ -311,40 +326,31 @@ object MiligramSession {
     @Volatile
     private var appContext: Context? = null
 
-    /** Latest non-archived chat list, used to title/mute notifications. */
-    @Volatile
-    private var chatsById: Map<Long, ChatSummary> = emptyMap()
-
     private val connectMutex = Mutex()
 
     private val coreListener = object : CoreEventListener {
         override fun onEvent(event: CoreEvent) {
-            if (event is CoreEvent.AuthStateChanged) {
-                lastAuthState = event.state
-                if (event.state is AuthState.Ready) {
-                    flushPendingWebPush()
-                    scope.launch {
-                        runCatching { client?.getMe() }
-                        runCatching { client?.loadChats(50u) }
+            when (event) {
+                is CoreEvent.AuthStateChanged -> {
+                    lastAuthState = event.state
+                    if (event.state is AuthState.Ready) {
+                        flushPendingWebPush()
+                        scope.launch {
+                            runCatching { client?.getMe() }
+                            runCatching { client?.loadChats(50u) }
+                        }
                     }
                 }
-            }
-            if (event is CoreEvent.ChatListUpdated) {
-                chatsById = event.chats.associateBy { it.id }
-            }
-            if (event is CoreEvent.MessageReceived && !event.message.isOutgoing) {
-                val msg = event.message
-                val chat = chatsById[msg.chatId]
-                val ctx = appContext
-                if (ctx != null && uiListener == null && chat?.isMuted != true) {
-                    val title = chat?.title ?: msg.senderName
-                    val body = if (msg.senderName.isNotBlank() && msg.senderName != title) {
-                        "${msg.senderName}: ${msg.text}"
-                    } else {
-                        msg.text
+                is CoreEvent.NotificationReceived -> {
+                    val ctx = appContext
+                    if (ctx != null && uiListener == null) {
+                        postMessageNotification(ctx, event.chatId, event.title, event.body)
                     }
-                    postMessageNotification(ctx, msg.chatId, title, body)
                 }
+                is CoreEvent.NotificationCleared -> {
+                    appContext?.let { cancelMessageNotification(it, event.chatId) }
+                }
+                else -> Unit
             }
             mainHandler.post { uiListener?.onEvent(event) }
         }
@@ -386,17 +392,6 @@ object MiligramSession {
             .apply()
     }
 
-    fun isAmoledBlack(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AMOLED_BLACK, false)
-
-    fun setAmoledBlack(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_AMOLED_BLACK, enabled)
-            .apply()
-        syncPreferencesToCore(context)
-    }
-
     fun isAnimationsEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_ANIMATIONS, false)
@@ -429,10 +424,6 @@ object MiligramSession {
             .putBoolean(KEY_EXACT_TIMESTAMPS, userPrefs.showExactTimestamps)
             .apply()
         client?.updatePreferences(userPrefs)
-    }
-
-    private fun syncPreferencesToCore(context: Context) {
-        client?.updatePreferences(loadPreferences(context))
     }
 
     fun updateNotificationMode(mode: NotificationMode, detail: String) {
@@ -469,14 +460,21 @@ object MiligramSession {
     ): Result<CoreSnapshot> = runCatching {
         init(context)
         val appCtx = context.applicationContext
-        val dbDir = File(appCtx.filesDir, "tdlib-db").apply { mkdirs() }
-        val filesDir = File(appCtx.filesDir, "tdlib-files").apply { mkdirs() }
 
         client?.let { old ->
             runCatching { old.shutdown() }
             runCatching { old.close() }
             client = null
         }
+
+        val (dbDir, filesDir) = MiligramLogic.tdlibDirs(appCtx.filesDir, useTestDc)
+        // One-time migration from the pre-DC-split flat layout (filesDir/tdlib-db) into prod_dc.
+        if (!useTestDc) {
+            MiligramLogic.migrateLegacyDir(File(appCtx.filesDir, "tdlib-db"), dbDir)
+            MiligramLogic.migrateLegacyDir(File(appCtx.filesDir, "tdlib-files"), filesDir)
+        }
+        dbDir.mkdirs()
+        filesDir.mkdirs()
 
         val config = ClientConfig(
             apiId = apiId,
@@ -588,6 +586,10 @@ object MiligramSession {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
         NotificationManagerCompat.from(context).notify(chatId.hashCode(), notif)
+    }
+
+    fun cancelMessageNotification(context: Context, chatId: Long) {
+        NotificationManagerCompat.from(context).cancel(chatId.hashCode())
     }
 
     fun currentSnapshot(): CoreSnapshot? = client?.snapshot()

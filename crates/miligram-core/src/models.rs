@@ -255,6 +255,14 @@ pub enum CoreEvent {
     ConnectionStateChanged { state: String },
     ErrorOccurred { message: String },
     PushRegistered { receiver_id: String },
+    NotificationReceived {
+        chat_id: i64,
+        title: String,
+        body: String,
+    },
+    NotificationCleared {
+        chat_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

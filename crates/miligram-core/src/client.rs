@@ -26,10 +26,14 @@ use crate::tdlib_json;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CHAT_LIST_COALESCE: Duration = Duration::from_millis(100);
+const FETCH_CONCURRENCY: usize = 8;
 /// Fixed `@extra` tags for fire-and-forget requests whose responses need special handling.
 const EXTRA_GET_ME: &str = "mg-get-me";
 const EXTRA_ME_FULL_INFO: &str = "mg-me-full-info";
 const EXTRA_TDLIB_PARAMS: &str = "mg-tdlib-params";
+const EXTRA_SCOPE_PRIVATE: &str = "mg-scope-private";
+const EXTRA_SCOPE_GROUP: &str = "mg-scope-group";
+const EXTRA_SCOPE_CHANNEL: &str = "mg-scope-channel";
 
 fn tagged(mut payload: Value, tag: &str) -> Value {
     payload["@extra"] = Value::String(tag.to_string());
@@ -159,6 +163,23 @@ impl Inner {
         Ok(resp)
     }
 
+    async fn fetch_user(&self, user_id: i64) -> Option<UserProfile> {
+        let val = self
+            .request(tdlib_json::build_get_user(user_id))
+            .await
+            .ok()?;
+        let profile = tdlib_json::parse_user_profile(&val)?;
+        let (_, _, fid) = self
+            .state
+            .write()
+            .expect("state lock")
+            .upsert_user(profile.clone());
+        if let Some(fid) = fid {
+            let _ = self.send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
+        }
+        Some(profile)
+    }
+
     fn handle_incoming_json(&self, raw: &str) {
         let val: Value = match serde_json::from_str(raw) {
             Ok(v) => v,
@@ -205,10 +226,26 @@ impl Inner {
                                     message: err.to_string(),
                                 });
                             }
+                            let _ = self.send_fire_and_forget(
+                                tdlib_json::build_set_option_integer("notification_group_count_max", 25),
+                            );
+                            let _ = self.send_fire_and_forget(
+                                tdlib_json::build_set_option_integer("notification_group_size_max", 10),
+                            );
                         }
                         if is_ready {
                             let _ = self
                                 .send_fire_and_forget(tagged(tdlib_json::build_get_me(), EXTRA_GET_ME));
+                            for (scope_ty, tag) in [
+                                ("notificationSettingsScopePrivateChats", EXTRA_SCOPE_PRIVATE),
+                                ("notificationSettingsScopeGroupChats", EXTRA_SCOPE_GROUP),
+                                ("notificationSettingsScopeChannelChats", EXTRA_SCOPE_CHANNEL),
+                            ] {
+                                let _ = self.send_fire_and_forget(tagged(
+                                    tdlib_json::build_get_scope_notification_settings(scope_ty),
+                                    tag,
+                                ));
+                            }
                         }
                         if is_closed {
                             self.closed_notify.notify_waiters();
@@ -384,6 +421,146 @@ impl Inner {
                 if self.state.write().expect("state lock").set_scope_mute(scope, muted) {
                     self.mark_chats_dirty();
                 }
+            }
+            "scopeNotificationSettings" => {
+                let scope = match extra {
+                    Some(EXTRA_SCOPE_PRIVATE) => 0,
+                    Some(EXTRA_SCOPE_GROUP) => 1,
+                    Some(EXTRA_SCOPE_CHANNEL) => 2,
+                    _ => return,
+                };
+                let muted = val
+                    .get("mute_for")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    > 0;
+                if self.state.write().expect("state lock").set_scope_mute(scope, muted) {
+                    self.mark_chats_dirty();
+                }
+            }
+            "updateNotificationGroup" => {
+                let Some(chat_id) = val.get("chat_id").and_then(tdlib_json::json_i64) else {
+                    return;
+                };
+                let total_count = val.get("total_count").and_then(Value::as_i64).unwrap_or(0);
+                if total_count <= 0 {
+                    self.emit(CoreEvent::NotificationCleared { chat_id });
+                    return;
+                }
+                let group_type = val
+                    .get("type")
+                    .and_then(|t| t.get("@type"))
+                    .and_then(Value::as_str);
+                let Some(added) = val.get("added_notifications").and_then(Value::as_array) else {
+                    return;
+                };
+                // Pick the latest non-silent notification in the batch; TDLib already filters
+                // muted chats, muted scopes, archived chats, and muted forum topics.
+                let latest = added.iter().rev().find(|n| {
+                    !n.get("is_silent").and_then(Value::as_bool).unwrap_or(false)
+                });
+                let Some(notif) = latest else {
+                    return;
+                };
+                let Some(ntype) = notif.get("type") else {
+                    return;
+                };
+                let ntype_tag = ntype.get("@type").and_then(Value::as_str).unwrap_or("");
+                let (chat_title, chat_is_muted, sender_name, preview) = {
+                    let st = self.state.read().expect("state lock");
+                    let chat = st.chats.get(&chat_id);
+                    let chat_title = chat.map(|c| c.title.clone()).unwrap_or_default();
+                    let chat_is_muted = chat.is_some_and(|c| c.is_muted);
+                    match ntype_tag {
+                        "notificationTypeNewMessage" => {
+                            let Some(msg_obj) = ntype.get("message") else {
+                                return;
+                            };
+                            if msg_obj
+                                .get("is_outgoing")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            let show_preview = ntype
+                                .get("show_preview")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            let raw_sender =
+                                tdlib_json::parse_sender_label(msg_obj.get("sender_id"), false);
+                            let sender = if let Some(uid) = raw_sender
+                                .strip_prefix("User #")
+                                .and_then(|s| s.parse::<i64>().ok())
+                            {
+                                st.users
+                                    .get(&uid)
+                                    .map(|u| u.display_name.clone())
+                                    .unwrap_or(raw_sender)
+                            } else if let Some(cid) = raw_sender
+                                .strip_prefix("Chat #")
+                                .and_then(|s| s.parse::<i64>().ok())
+                            {
+                                st.chats
+                                    .get(&cid)
+                                    .map(|c| c.title.clone())
+                                    .unwrap_or(raw_sender)
+                            } else {
+                                raw_sender
+                            };
+                            let preview = if show_preview {
+                                msg_obj
+                                    .get("content")
+                                    .map(tdlib_json::extract_chat_preview_text)
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            (chat_title, chat_is_muted, sender, preview)
+                        }
+                        "notificationTypeNewPushMessage" => {
+                            if ntype
+                                .get("is_outgoing")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            let sender = ntype
+                                .get("sender_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let preview =
+                                tdlib_json::parse_push_content_preview(ntype.get("content"));
+                            (chat_title, chat_is_muted, sender, preview)
+                        }
+                        _ => return,
+                    }
+                };
+                // Belt-and-suspenders: never alert for ordinary messages in a chat CoreState knows is muted
+                // (mentions/replies arrive in `notificationGroupTypeMentions` and remain allowed).
+                if group_type == Some("notificationGroupTypeMessages") && chat_is_muted {
+                    return;
+                }
+                let title = if chat_title.is_empty() {
+                    sender_name.clone()
+                } else {
+                    chat_title
+                };
+                let body = if !preview.is_empty()
+                    && !sender_name.is_empty()
+                    && sender_name != title
+                {
+                    format!("{sender_name}: {preview}")
+                } else {
+                    preview
+                };
+                self.emit(CoreEvent::NotificationReceived {
+                    chat_id,
+                    title,
+                    body,
+                });
             }
             "updateChatDraftMessage" => {
                 if let Some(chat_id) = val.get("chat_id").and_then(tdlib_json::json_i64) {
@@ -881,6 +1058,14 @@ impl MiligramClient {
 
         *self.receive_thread.lock().expect("thread lock") = Some(handle);
 
+        // Enable TDLib's built-in notification engine before auth completes so TDLib
+        // evaluates per-chat/scope/topic/archive mute rules and silent flags natively.
+        let _ = self.inner.send_fire_and_forget(
+            tdlib_json::build_set_option_integer("notification_group_count_max", 25),
+        );
+        let _ = self.inner.send_fire_and_forget(
+            tdlib_json::build_set_option_integer("notification_group_size_max", 10),
+        );
         self.inner
             .send_fire_and_forget(tdlib_json::build_get_authorization_state())?;
         Ok(())
@@ -1324,15 +1509,14 @@ impl MiligramClient {
         let user_ids: Vec<i64> = resp
             .get("user_ids")
             .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(tdlib_json::json_i64).collect())
+            .map(|arr| arr.iter().filter_map(tdlib_json::json_i64).take(100).collect())
             .unwrap_or_default();
 
-        let mut contacts = Vec::with_capacity(user_ids.len());
-        for uid in user_ids.into_iter().take(100) {
-            if let Some(u) = self.fetch_or_cached_user(uid).await {
-                contacts.push(u);
-            }
-        }
+        let users = self.fetch_users_map(&user_ids).await;
+        let mut contacts: Vec<UserProfile> = user_ids
+            .into_iter()
+            .filter_map(|uid| users.get(&uid).cloned())
+            .collect();
         contacts.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
         Ok(contacts)
     }
@@ -1345,12 +1529,15 @@ impl MiligramClient {
         let chat = tdlib_json::parse_chat(&resp).ok_or_else(|| MiligramError::Serialization {
             detail: "Unexpected createPrivateChat response".to_string(),
         })?;
-        let fid = self
-            .inner
-            .state
-            .write()
-            .expect("state lock")
-            .upsert_chat(chat.clone());
+        let (use_default, own_muted) =
+            tdlib_json::parse_chat_mute(resp.get("notification_settings"));
+        let fid = {
+            let mut st = self.inner.state.write().expect("state lock");
+            let cid = chat.id;
+            let fid = st.upsert_chat(chat.clone());
+            st.set_chat_mute(cid, use_default, own_muted);
+            fid
+        };
         if let Some(fid) = fid {
             let _ = self
                 .inner
@@ -1404,12 +1591,15 @@ impl MiligramClient {
         let chat = tdlib_json::parse_chat(&resp).ok_or_else(|| MiligramError::Serialization {
             detail: "Unexpected createNewSupergroupChat response".to_string(),
         })?;
-        let fid = self
-            .inner
-            .state
-            .write()
-            .expect("state lock")
-            .upsert_chat(chat.clone());
+        let (use_default, own_muted) =
+            tdlib_json::parse_chat_mute(resp.get("notification_settings"));
+        let fid = {
+            let mut st = self.inner.state.write().expect("state lock");
+            let cid = chat.id;
+            let fid = st.upsert_chat(chat.clone());
+            st.set_chat_mute(cid, use_default, own_muted);
+            fid
+        };
         if let Some(fid) = fid {
             let _ = self
                 .inner
@@ -1472,30 +1662,43 @@ impl MiligramClient {
                 }
             }
         }
-        let mut results = Vec::new();
-        for cid in ids.into_iter().take(effective_limit as usize) {
-            let cached = self
-                .inner
-                .state
-                .read()
-                .expect("state lock")
-                .chats
-                .get(&cid)
-                .cloned();
-            if let Some(c) = cached {
-                results.push(c);
-            } else if let Ok(chat_val) = self.inner.request(tdlib_json::build_get_chat(cid)).await {
-                if let Some(chat) = tdlib_json::parse_chat(&chat_val) {
-                    let _ = self
-                        .inner
-                        .state
-                        .write()
-                        .expect("state lock")
-                        .upsert_chat(chat.clone());
-                    results.push(chat);
+        ids.truncate(effective_limit as usize);
+        let mut found = HashMap::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        {
+            let st = self.inner.state.read().expect("state lock");
+            for &cid in &ids {
+                if found.contains_key(&cid) {
+                    continue;
+                }
+                if let Some(c) = st.chats.get(&cid) {
+                    found.insert(cid, c.clone());
+                } else if !missing.contains(&cid) {
+                    missing.push(cid);
                 }
             }
         }
+        if !missing.is_empty() {
+            found.extend(
+                fetch_bounded(missing, &self.inner, |inner, cid| async move {
+                    let chat_val = inner.request(tdlib_json::build_get_chat(cid)).await.ok()?;
+                    let chat = tdlib_json::parse_chat(&chat_val)?;
+                    let (use_default, own_muted) =
+                        tdlib_json::parse_chat_mute(chat_val.get("notification_settings"));
+                    {
+                        let mut st = inner.state.write().expect("state lock");
+                        let _ = st.upsert_chat(chat.clone());
+                        st.set_chat_mute(cid, use_default, own_muted);
+                    }
+                    Some(chat)
+                })
+                .await,
+            );
+        }
+        let results = ids
+            .into_iter()
+            .filter_map(|cid| found.get(&cid).cloned())
+            .collect();
         Ok(results)
     }
 
@@ -2097,50 +2300,70 @@ impl MiligramClient {
 
 impl MiligramClient {
     async fn fetch_or_cached_user(&self, user_id: i64) -> Option<UserProfile> {
-        let cached = self
+        if let Some(u) = self
             .inner
             .state
             .read()
             .expect("state lock")
             .users
             .get(&user_id)
-            .cloned();
-        if cached.is_some() {
-            return cached;
+            .cloned()
+        {
+            return Some(u);
         }
-        let val = self
-            .inner
-            .request(tdlib_json::build_get_user(user_id))
-            .await
-            .ok()?;
-        let profile = tdlib_json::parse_user_profile(&val)?;
-        let (_, _, fid) = self
-            .inner
-            .state
-            .write()
-            .expect("state lock")
-            .upsert_user(profile.clone());
-        if let Some(fid) = fid {
-            let _ = self
-                .inner
-                .send_fire_and_forget(tdlib_json::build_download_file(fid, 1));
+        self.inner.fetch_user(user_id).await
+    }
+
+    async fn fetch_users_map(&self, user_ids: &[i64]) -> HashMap<i64, UserProfile> {
+        let mut found = HashMap::with_capacity(user_ids.len());
+        let mut missing = Vec::new();
+        {
+            let st = self.inner.state.read().expect("state lock");
+            for &uid in user_ids {
+                if found.contains_key(&uid) {
+                    continue;
+                }
+                if let Some(u) = st.users.get(&uid) {
+                    found.insert(uid, u.clone());
+                } else if !missing.contains(&uid) {
+                    missing.push(uid);
+                }
+            }
         }
-        Some(profile)
+        if !missing.is_empty() {
+            found.extend(
+                fetch_bounded(missing, &self.inner, |inner, uid| async move {
+                    inner.fetch_user(uid).await
+                })
+                .await,
+            );
+        }
+        found
     }
 
     async fn resolve_members(&self, raw_members: &[Value]) -> Vec<GroupMemberItem> {
-        let mut out = Vec::with_capacity(raw_members.len().min(60));
-        for m in raw_members.iter().take(60) {
-            let uid = m
-                .get("member_id")
-                .and_then(|s| s.get("user_id"))
-                .and_then(tdlib_json::json_i64);
-            let Some(uid) = uid else { continue };
-            let role = tdlib_json::parse_chat_member_role(m.get("status"));
-            if let Some(user) = self.fetch_or_cached_user(uid).await {
-                out.push(GroupMemberItem { user, role });
-            }
-        }
+        let entries: Vec<(i64, String)> = raw_members
+            .iter()
+            .take(60)
+            .filter_map(|m| {
+                let uid = m
+                    .get("member_id")
+                    .and_then(|s| s.get("user_id"))
+                    .and_then(tdlib_json::json_i64)?;
+                Some((uid, tdlib_json::parse_chat_member_role(m.get("status"))))
+            })
+            .collect();
+        let uids: Vec<i64> = entries.iter().map(|(uid, _)| *uid).collect();
+        let users = self.fetch_users_map(&uids).await;
+        let mut out: Vec<GroupMemberItem> = entries
+            .into_iter()
+            .filter_map(|(uid, role)| {
+                users
+                    .get(&uid)
+                    .cloned()
+                    .map(|user| GroupMemberItem { user, role })
+            })
+            .collect();
         out.sort_by(|a, b| {
             let rank = |r: &str| match r {
                 "owner" => 0,
@@ -2295,6 +2518,38 @@ impl MiligramClient {
     }
 }
 
+/// Run up to `FETCH_CONCURRENCY` TDLib fetches in parallel without blocking on stragglers.
+async fn fetch_bounded<K, V, F, Fut>(
+    keys: Vec<K>,
+    inner: &Arc<Inner>,
+    mut f: F,
+) -> HashMap<K, V>
+where
+    K: Copy + Eq + std::hash::Hash + Send + 'static,
+    V: Send + 'static,
+    F: FnMut(Arc<Inner>, K) -> Fut,
+    Fut: std::future::Future<Output = Option<V>> + Send + 'static,
+{
+    let mut out = HashMap::with_capacity(keys.len());
+    let mut iter = keys.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..FETCH_CONCURRENCY {
+        let Some(k) = iter.next() else { break };
+        let fut = f(Arc::clone(inner), k);
+        set.spawn(async move { (k, fut.await) });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((k, Some(v))) = res {
+            out.insert(k, v);
+        }
+        if let Some(k) = iter.next() {
+            let fut = f(Arc::clone(inner), k);
+            set.spawn(async move { (k, fut.await) });
+        }
+    }
+    out
+}
+
 impl Drop for MiligramClient {
     fn drop(&mut self) {
         self.inner.shutdown_flag.store(true, Ordering::SeqCst);
@@ -2443,6 +2698,47 @@ mod tests {
                                 "@type": "messageText",
                                 "text": { "@type": "formattedText", "text": text }
                             }
+                        }));
+                    }
+                }
+                "getContacts" => {
+                    if let Some(ex) = extra {
+                        let ids: Vec<i64> = (1..=12).rev().collect();
+                        self.push_incoming(json!({ "@type": "users", "@extra": ex, "user_ids": ids }));
+                    }
+                }
+                "getUser" => {
+                    if let Some(ex) = extra {
+                        let uid = val["user_id"].as_i64().unwrap();
+                        self.push_incoming(json!({
+                            "@type": "user",
+                            "@extra": ex,
+                            "id": uid,
+                            "first_name": format!("Name{:02}", 20 - uid),
+                            "status": if uid == 2 {
+                                json!({ "@type": "userStatusOnline" })
+                            } else {
+                                json!({ "@type": "userStatusOffline" })
+                            }
+                        }));
+                    }
+                }
+                "searchChats" => {
+                    if let Some(ex) = extra {
+                        let ids: Vec<i64> = (101..=112).rev().collect();
+                        self.push_incoming(json!({ "@type": "chats", "@extra": ex, "chat_ids": ids }));
+                    }
+                }
+                "getChat" => {
+                    if let Some(ex) = extra {
+                        let cid = val["chat_id"].as_i64().unwrap();
+                        self.push_incoming(json!({
+                            "@type": "chat",
+                            "@extra": ex,
+                            "id": cid,
+                            "title": format!("Chat {cid}"),
+                            "type": { "@type": "chatTypePrivate", "user_id": cid },
+                            "positions": []
                         }));
                     }
                 }
@@ -2729,5 +3025,158 @@ mod tests {
         // Mock `execute` answers `{"@type":"ok"}`, not a formattedText.
         let ft = client.inner.formatted_text("**hi** 2*3");
         assert_eq!(ft, tdlib_json::plain_formatted_text("**hi** 2*3"));
+    }
+
+    #[tokio::test]
+    async fn bounded_concurrent_fetches_preserve_order() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        client.start().unwrap();
+
+        // 12 uncached contacts (> FETCH_CONCURRENCY=8) come back sorted alphabetically by display_name.
+        let contacts = client.get_contacts().await.unwrap();
+        assert_eq!(contacts.len(), 12);
+        let names: Vec<&str> = contacts.iter().map(|u| u.display_name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+
+        // 12 uncached chats preserve TDLib's exact search order (112 down to 101).
+        let found = client.search_chats("ab".into(), 20).await.unwrap();
+        let found_ids: Vec<i64> = found.iter().map(|c| c.id).collect();
+        let expected_ids: Vec<i64> = (101..=112).rev().collect();
+        assert_eq!(found_ids, expected_ids);
+
+        // resolve_members sorts owner -> admin -> online -> name.
+        let raw_members = vec![
+            json!({ "member_id": { "user_id": 1 }, "status": { "@type": "chatMemberStatusMember" } }),
+            json!({ "member_id": { "user_id": 2 }, "status": { "@type": "chatMemberStatusMember" } }),
+            json!({ "member_id": { "user_id": 3 }, "status": { "@type": "chatMemberStatusAdministrator" } }),
+            json!({ "member_id": { "user_id": 4 }, "status": { "@type": "chatMemberStatusCreator" } }),
+        ];
+        let members = client.resolve_members(&raw_members).await;
+        let member_ids: Vec<i64> = members.iter().map(|m| m.user.id).collect();
+        assert_eq!(member_ids, vec![4, 3, 2, 1]);
+
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn notification_groups_respect_mute_silent_preview_and_clear() {
+        let mock = MockTdTransport::new();
+        let client = MiligramClient::with_transport(valid_config(), mock).unwrap();
+        let mut rx = client.subscribe_events();
+
+        let group = json!({ "@type": "chatTypeBasicGroup", "basic_group_id": 9 });
+        // Chat 10: unmuted archived group (not in chatListMain at all!)
+        let archive_pos = json!([{ "list": { "@type": "chatListArchive" }, "order": "100" }]);
+        feed(&client, json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 10, "title": "Archived Team", "type": group, "positions": archive_pos,
+                "notification_settings": { "use_default_mute_for": false, "mute_for": 0 }
+            }
+        }));
+        // Chat 11: muted group via scope default
+        feed(&client, json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 11, "title": "Noisy Group", "type": group, "positions": [],
+                "notification_settings": { "use_default_mute_for": true, "mute_for": 0 }
+            }
+        }));
+        feed(&client, json!({
+            "@type": "scopeNotificationSettings",
+            "@extra": EXTRA_SCOPE_GROUP,
+            "mute_for": 2_147_483_647
+        }));
+        assert!(client.inner.state.read().unwrap().chats[&11].is_muted);
+
+        feed(&client, json!({ "@type": "updateUser", "user": { "id": 5, "first_name": "Ada" } }));
+
+        let drain = |rx: &mut broadcast::Receiver<CoreEvent>| -> Vec<CoreEvent> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, CoreEvent::NotificationReceived { .. } | CoreEvent::NotificationCleared { .. }) {
+                    out.push(ev);
+                }
+            }
+            out
+        };
+        let _ = drain(&mut rx);
+
+        let notif_group = |chat_id: i64, gtype: &str, silent: bool, show_preview: bool, text: &str| json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 1,
+            "type": { "@type": gtype },
+            "chat_id": chat_id,
+            "total_count": 1,
+            "added_notifications": [{
+                "id": 100,
+                "date": 1_700_000_000,
+                "is_silent": silent,
+                "type": {
+                    "@type": "notificationTypeNewMessage",
+                    "show_preview": show_preview,
+                    "message": {
+                        "id": 1, "chat_id": chat_id, "is_outgoing": false, "date": 1_700_000_000,
+                        "sender_id": { "@type": "messageSenderUser", "user_id": 5 },
+                        "content": { "@type": "messageText", "text": { "text": text } }
+                    }
+                }
+            }],
+            "removed_notification_ids": []
+        });
+
+        // 1. Unmuted archived chat gets proper group title + sender prefix.
+        feed(&client, notif_group(10, "notificationGroupTypeMessages", false, true, "hello"));
+        assert_eq!(
+            drain(&mut rx),
+            vec![CoreEvent::NotificationReceived {
+                chat_id: 10,
+                title: "Archived Team".into(),
+                body: "Ada: hello".into(),
+            }]
+        );
+
+        // 2. Silent notification emits nothing.
+        feed(&client, notif_group(10, "notificationGroupTypeMessages", true, true, "shh"));
+        assert!(drain(&mut rx).is_empty());
+
+        // 3. Muted chat ordinary messages are suppressed, while mentions still pass through.
+        feed(&client, notif_group(11, "notificationGroupTypeMessages", false, true, "spam"));
+        assert!(drain(&mut rx).is_empty());
+        feed(&client, notif_group(11, "notificationGroupTypeMentions", false, true, "@you ping"));
+        assert_eq!(
+            drain(&mut rx),
+            vec![CoreEvent::NotificationReceived {
+                chat_id: 11,
+                title: "Noisy Group".into(),
+                body: "Ada: @you ping".into(),
+            }]
+        );
+
+        // 4. Hidden preview emits empty body.
+        feed(&client, notif_group(10, "notificationGroupTypeMessages", false, false, "secret"));
+        assert_eq!(
+            drain(&mut rx),
+            vec![CoreEvent::NotificationReceived {
+                chat_id: 10,
+                title: "Archived Team".into(),
+                body: String::new(),
+            }]
+        );
+
+        // 5. total_count == 0 clears the notification.
+        feed(&client, json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 1,
+            "type": { "@type": "notificationGroupTypeMessages" },
+            "chat_id": 10,
+            "total_count": 0,
+            "added_notifications": [],
+            "removed_notification_ids": [100]
+        }));
+        assert_eq!(drain(&mut rx), vec![CoreEvent::NotificationCleared { chat_id: 10 }]);
     }
 }
