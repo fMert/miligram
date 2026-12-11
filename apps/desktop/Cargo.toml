@@ -2,7 +2,7 @@
 name = "miligram-desktop"
 version.workspace = true
 edition.workspace = true
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Miligram Linux desktop client (GPUI)"
 
 [dependencies]

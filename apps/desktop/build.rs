@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Fallback linker helper for Linux hosts that have runtime `libxkbcommon.so.0`
 //! and `libxkbcommon-x11.so.0` installed without the `-dev` unversioned `.so` symlinks.

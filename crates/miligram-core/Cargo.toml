@@ -2,7 +2,7 @@
 name = "miligram-core"
 version.workspace = true
 edition.workspace = true
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Shared headless Rust core for Miligram (TDLib modern C JSON FFI + UniFFI)"
 
 [lib]

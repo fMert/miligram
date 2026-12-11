@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Theme palettes, avatars, and Linux desktop OS helpers (file picker, xdg-open).
 

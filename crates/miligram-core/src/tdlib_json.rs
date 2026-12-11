@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! TDLib JSON protocol builders and parsers verified against `tdlib/td@e7ac61dd` (`td_api.tl`).
 

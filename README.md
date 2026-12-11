@@ -6,7 +6,7 @@ Lightweight, FOSS cross-platform client (`org.miligram.app`) written in Rust and
 
 ## License & F-Droid Compliance
 
-- **License:** GNU General Public License v3.0 or later ([`GPL-3.0-or-later`](LICENSE)).
+- **License:** MIT License ([`MIT`](LICENSE)).
 - **Zero proprietary dependencies:** No Google Play Services, no Firebase Cloud Messaging (FCM), no proprietary analytics or crash SDKs.
 - **100% build-from-source:** Zero prebuilt `.so` binaries are committed to git (`apps/android/app/src/main/jniLibs/` and `third_party/` are gitignored). TDLib, OpenSSL, and Rust native libraries are compiled from pinned upstream sources.
 - **Pinned toolchain & upstream versions:**

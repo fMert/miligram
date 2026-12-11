@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Miligram Linux desktop client built with GPUI on top of `miligram-core`.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 # Build crates/miligram-core for Android arm64-v8a and generate UniFFI Kotlin bindings.
 
 set -euo pipefail

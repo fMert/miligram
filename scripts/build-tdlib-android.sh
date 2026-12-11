@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 # Cross-compile OpenSSL and TDLib (libtdjson.so) from source for Android arm64-v8a (API 26+).
 
 set -euo pipefail

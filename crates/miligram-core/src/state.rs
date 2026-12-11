@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! In-memory reactive UI projection, optimistic message queue, Forkgram sorting,
 //! user/file caches, local timestamp/date/size formatting, media sizing, and entity rendering.

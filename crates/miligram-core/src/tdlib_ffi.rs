@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! Minimal hand-written FFI against TDLib's modern C JSON interface:
 //! `td_create_client_id`, `td_send`, `td_receive`, and `td_execute`.

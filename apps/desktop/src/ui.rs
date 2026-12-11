@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 
 //! GPUI view rendering for login, Telegram-style sidebar/drawer, rich messages, info panel, and modals.
 
